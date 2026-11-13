@@ -1,20 +1,23 @@
 name: ride_tft
 description: Landscape motorcycle TFT cockpit prototype
 publish_to: "none"
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
-  sdk: ">=3.10.0 <4.0.0"
+  sdk: ">=3.13.0 <4.0.0"
   flutter: ">=3.38.1"
 
 dependencies:
   flutter:
     sdk: flutter
-  mapbox_maps_flutter: ^3.34.2
+  google_maps_flutter: ^2.19.0
   geolocator: ^14.1.2
-  http: ^1.3.0
+  geolocator_android: ^5.2.1
+  flutter_compass: ^0.8.1
+  http: ^1.6.0
   shared_preferences: ^2.5.3
   flutter_dotenv: ^6.0.0
+  flutter_tts: ^4.2.5
 
 dev_dependencies:
   flutter_test:
