@@ -4,7 +4,7 @@ Landscape motorcycle cockpit prototype for Android / Poco M2 Pro.
 
 ## Provider architecture
 
-- **Google Maps Flutter SDK** renders the live map, road labels, buildings, map gestures and 3D camera tilt.
+- **Google Maps Flutter SDK** renders the live map, road labels, buildings and map gestures. The map defaults to a flat 2D view; 3D camera tilt remains available through the perspective toggle.
 - **Google Places API (New)** provides Indian place/address autocomplete.
 - **Google Routes API** computes motorcycle routes with `TWO_WHEELER` for India.
 - **Geolocator** supplies live GPS and speed; **flutter_compass** supplies the device's physical compass heading while stationary or moving slowly.
@@ -71,4 +71,6 @@ Actual GPS cadence depends on the phone's GNSS, Google Play services, battery mo
 
 - Mapbox and Mappls dependencies/endpoints are removed from the source.
 - Weather still uses Open-Meteo; ride summaries remain local with SharedPreferences.
-- Media controls and bike RPM/gear/fuel remain UI placeholders until Android MediaSession and bike telemetry hardware are connected.
+- Ride history can share a generated ride-stats image through Android's share sheet.
+- Local music supports saved in-app playlists, repeat and shuffle; the phone-media tab controls supported Android media sessions.
+- Bike RPM/gear/fuel remain UI placeholders until bike telemetry hardware is connected.

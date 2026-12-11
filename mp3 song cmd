@@ -1,0 +1,7 @@
+yt-dlp \
+  --batch-file links.txt \
+  --yes-playlist \
+  -x \
+  --audio-format mp3 \
+  --audio-quality 0 \
+  -o "%(playlist_title|Singles)s/%(title)s.%(ext)s"

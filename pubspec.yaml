@@ -18,6 +18,11 @@ dependencies:
   shared_preferences: ^2.5.3
   flutter_dotenv: ^6.0.0
   flutter_tts: ^4.2.5
+  audio_service: ^0.18.19
+  just_audio: ^0.10.6
+  just_audio_background: ^0.0.1-beta.17
+  media_notification_service: ^0.0.2
+  share_plus: ^13.3.1
 
 dev_dependencies:
   flutter_test:

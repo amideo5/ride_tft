@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'dart:ui' show FontFeature;
 import 'dart:ui' as ui;
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show Factory;
 import 'package:http/http.dart' as http;
@@ -17,6 +18,11 @@ import 'package:geolocator/geolocator.dart' as geo;
 import 'package:flutter_compass/flutter_compass.dart';
 import 'package:geolocator_android/geolocator_android.dart' as geo_android;
 import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:audio_service/audio_service.dart' show MediaItem;
+import 'package:just_audio/just_audio.dart';
+import 'package:just_audio_background/just_audio_background.dart';
+import 'package:media_notification_service/media_notification_service.dart';
+import 'package:share_plus/share_plus.dart';
 
 // Loaded from the local .env asset before runApp().
 String _googleMapsAndroidKey = '';
@@ -26,6 +32,253 @@ const _bg = Color(0xFF070B10);
 const _panel = Color(0xFF111A23);
 const _panel2 = Color(0xFF17232E);
 const _muted = Color(0xFF8799A8);
+
+const MethodChannel _localAudioChannel = MethodChannel('ride_tft/local_audio');
+
+class LocalAudioSong {
+  const LocalAudioSong({
+    required this.id,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.duration,
+    required this.uri,
+  });
+
+  final String id;
+  final String title;
+  final String artist;
+  final String album;
+  final int duration;
+  final String uri;
+
+  factory LocalAudioSong.fromMap(Map<String, dynamic> map) {
+    return LocalAudioSong(
+      id: map['id'].toString(),
+      title: (map['title'] as String?)?.trim().isNotEmpty == true
+          ? (map['title'] as String).trim()
+          : 'Unknown title',
+      artist: (map['artist'] as String?)?.trim().isNotEmpty == true
+          ? (map['artist'] as String).trim()
+          : 'Unknown artist',
+      album: (map['album'] as String?)?.trim().isNotEmpty == true
+          ? (map['album'] as String).trim()
+          : 'Unknown album',
+      duration: (map['duration'] as num?)?.toInt() ?? 0,
+      uri: map['uri'] as String,
+    );
+  }
+}
+
+class LocalMusicPlaylist {
+  const LocalMusicPlaylist({
+    required this.id,
+    required this.name,
+    required this.songIds,
+  });
+
+  final String id;
+  final String name;
+  final List<String> songIds;
+
+  factory LocalMusicPlaylist.fromMap(Map<String, dynamic> map) {
+    final rawSongIds = map['songIds'];
+    return LocalMusicPlaylist(
+      id: map['id']?.toString() ?? '',
+      name: map['name']?.toString() ?? '',
+      songIds: rawSongIds is List
+          ? rawSongIds.map((id) => id.toString()).toList()
+          : const [],
+    );
+  }
+
+  Map<String, dynamic> toJson() => {'id': id, 'name': name, 'songIds': songIds};
+}
+
+class _CreatePlaylistDialog extends StatefulWidget {
+  const _CreatePlaylistDialog({required this.songs});
+
+  final List<LocalAudioSong> songs;
+
+  @override
+  State<_CreatePlaylistDialog> createState() => _CreatePlaylistDialogState();
+}
+
+class _CreatePlaylistDialogState extends State<_CreatePlaylistDialog> {
+  final TextEditingController _nameController = TextEditingController();
+  final Set<String> _selectedSongIds = {};
+  String? _validationMessage;
+
+  @override
+  void dispose() {
+    _nameController.dispose();
+    super.dispose();
+  }
+
+  void _createPlaylist() {
+    final name = _nameController.text.trim();
+    if (name.isEmpty || _selectedSongIds.isEmpty) {
+      setState(() {
+        _validationMessage = name.isEmpty
+            ? 'Enter a playlist name.'
+            : 'Select at least one song.';
+      });
+      return;
+    }
+
+    Navigator.of(context).pop(
+      LocalMusicPlaylist(
+        id: DateTime.now().microsecondsSinceEpoch.toString(),
+        name: name,
+        songIds: widget.songs
+            .where((song) => _selectedSongIds.contains(song.id))
+            .map((song) => song.id)
+            .toList(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final screenSize = MediaQuery.sizeOf(context);
+    final dialogHeight = math.min(520.0, screenSize.height - 48).toDouble();
+    final dialogWidth = math.min(520.0, screenSize.width - 40).toDouble();
+
+    return Dialog(
+      backgroundColor: Colors.transparent,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
+      child: SizedBox(
+        width: dialogWidth,
+        height: dialogHeight,
+        child: Material(
+          color: _panel,
+          clipBehavior: Clip.antiAlias,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(20),
+            side: const BorderSide(color: Color(0xFF2D4656)),
+          ),
+          child: CustomScrollView(
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(20, 14, 14, 8),
+                sliver: SliverList(
+                  delegate: SliverChildListDelegate([
+                    Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            'NEW PLAYLIST',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 1.2,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Close',
+                          onPressed: () => Navigator.pop(context),
+                          icon: const Icon(Icons.close_rounded, color: _muted),
+                        ),
+                      ],
+                    ),
+                    TextField(
+                      controller: _nameController,
+                      maxLength: 40,
+                      textCapitalization: TextCapitalization.words,
+                      decoration: const InputDecoration(
+                        labelText: 'Playlist name',
+                        hintText: 'Weekend ride',
+                        counterText: '',
+                      ),
+                      onChanged: (_) {
+                        if (_validationMessage != null) {
+                          setState(() => _validationMessage = null);
+                        }
+                      },
+                    ),
+                    if (_validationMessage != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                          _validationMessage!,
+                          style: const TextStyle(
+                            color: Color(0xFFFF8A80),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                    const Padding(
+                      padding: EdgeInsets.only(top: 12, bottom: 4),
+                      child: Text(
+                        'CHOOSE SONGS',
+                        style: TextStyle(
+                          color: _accent,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 1.2,
+                        ),
+                      ),
+                    ),
+                  ]),
+                ),
+              ),
+              SliverList(
+                delegate: SliverChildBuilderDelegate((context, index) {
+                  final song = widget.songs[index];
+                  return CheckboxListTile(
+                    value: _selectedSongIds.contains(song.id),
+                    activeColor: _accent,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 18),
+                    title: Text(
+                      song.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      '${song.artist} · ${song.album}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onChanged: (selected) {
+                      setState(() {
+                        if (selected == true) {
+                          _selectedSongIds.add(song.id);
+                        } else {
+                          _selectedSongIds.remove(song.id);
+                        }
+                        _validationMessage = null;
+                      });
+                    },
+                  );
+                }, childCount: widget.songs.length),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+                sliver: SliverToBoxAdapter(
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(context),
+                        child: const Text('CANCEL'),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton(
+                        onPressed: _createPlaylist,
+                        child: const Text('CREATE'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
 
 // High-contrast dark TFT map: local streets, arterial roads and highways each
 // use distinct luminance levels so the road network remains readable at night.
@@ -57,6 +310,11 @@ Future<void> main() async {
   // .env is optional so the app can still launch in preview mode before keys
   // are configured. Once .env is populated, plain `flutter run` uses them.
   await dotenv.load(fileName: '.env', isOptional: true);
+  await JustAudioBackground.init(
+    androidNotificationChannelId: 'com.ride.tft.audio',
+    androidNotificationChannelName: 'RIDE TFT Music',
+    androidNotificationOngoing: true,
+  );
   final androidKey = dotenv.env['GOOGLE_MAPS_ANDROID_API_KEY']?.trim() ?? '';
   final restKey = dotenv.env['GOOGLE_MAPS_REST_API_KEY']?.trim() ?? '';
   _googleMapsAndroidKey = androidKey.startsWith('YOUR_') ? '' : androidKey;
@@ -119,6 +377,25 @@ class _CockpitScreenState extends State<CockpitScreen> {
   final ScrollController _dashboardScrollController = ScrollController();
   final PageController _navigationPageController = PageController();
   int _navigationPage = 0;
+  bool _mapMode = false;
+  bool _musicMode = false;
+  int _musicTab = 0;
+  int _localLibraryTab = 0;
+  String? _selectedPlaylistId;
+  final AudioPlayer _audioPlayer = AudioPlayer();
+  final MediaNotificationService _externalMediaService =
+      MediaNotificationService();
+  final List<StreamSubscription<dynamic>> _mediaSubscriptions = [];
+  List<LocalAudioSong> _songs = [];
+  List<LocalAudioSong> _activeLocalQueue = [];
+  List<LocalMusicPlaylist> _musicPlaylists = [];
+  bool _musicPlaylistsLoading = true;
+  bool _musicLoading = false;
+  bool _musicPermissionDenied = false;
+  bool _externalMediaPermission = false;
+  dynamic _externalMedia;
+  dynamic _externalPosition;
+  bool _externalMediaLoading = false;
   List<Map<String, dynamic>> _suggestions = [];
   List<Map<String, dynamic>> _history = [];
   List<RouteStep> _routeSteps = [];
@@ -139,7 +416,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
   String _travelMode = 'TWO_WHEELER';
   // Map and routing controls.
   bool _trafficEnabled = true;
-  String _mapLayer = 'NORMAL'; // NORMAL, SATELLITE, TERRAIN, HYBRID
+  String _mapLayer = 'TERRAIN'; // NORMAL, SATELLITE, TERRAIN, HYBRID
   String _mapStyleMode = 'AUTO'; // AUTO, DAY, NIGHT
   bool _hudMode = false;
   bool _avoidHighways = false;
@@ -207,16 +484,8 @@ class _CockpitScreenState extends State<CockpitScreen> {
   bool _gpsAvailable = false;
   bool _locationPermissionDenied = false;
   bool _followRide = true;
-  bool _is3d = true;
-  bool _isPlaying = false;
-  int _trackIndex = 0;
-
+  bool _is3d = false;
   static const _demoCenter = LatLng(12.9716, 77.5946);
-  static const _tracks = [
-    ('Midnight City', 'M83 · Hurry Up, We’re Dreaming'),
-    ('Nightcall', 'Kavinsky · OutRun'),
-    ('A Moment Apart', 'ODESZA · A Moment Apart'),
-  ];
 
   @override
   void initState() {
@@ -235,8 +504,10 @@ class _CockpitScreenState extends State<CockpitScreen> {
     unawaited(_initializeTurnSpeech());
     unawaited(_createRiderMarkerIcon());
     _loadHistory();
+    unawaited(_loadMusicPlaylists());
     _loadRideSettings();
     _loadWeather();
+    _listenToExternalMedia();
   }
 
   @override
@@ -249,6 +520,10 @@ class _CockpitScreenState extends State<CockpitScreen> {
     _dashboardScrollController.dispose();
     unawaited(_turnTts.stop());
     _navigationPageController.dispose();
+    for (final subscription in _mediaSubscriptions) {
+      unawaited(subscription.cancel());
+    }
+    unawaited(_audioPlayer.dispose());
     super.dispose();
   }
 
@@ -390,6 +665,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
           cached.accuracy <= 45) {
         _position = cached;
         _lastPosition = cached;
+        _gpsAvailable = true;
         if (mounted) setState(() {});
       }
 
@@ -551,7 +827,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
     }
 
     final previous = _position;
-    if (previous == null) return candidate.accuracy <= 35;
+    if (previous == null) return candidate.accuracy <= 45;
 
     final elapsed = candidate.timestamp.difference(previous.timestamp);
     if (elapsed.inMilliseconds <= 0) return false;
@@ -561,7 +837,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _movementConfirmations = 0;
       _stationaryFixSamples = 0;
       _speedKmh = 0;
-      return false;
+      return true;
     }
 
     final displacement = geo.Geolocator.distanceBetween(
@@ -696,6 +972,11 @@ class _CockpitScreenState extends State<CockpitScreen> {
   void _onPosition(geo.Position position) {
     if (!mounted) return;
     final now = DateTime.now();
+    final previousPosition = _position;
+    final resetsStalePosition =
+        previousPosition != null &&
+        position.timestamp.difference(previousPosition.timestamp) >
+            const Duration(seconds: 15);
     if (!_shouldAcceptGpsFix(position)) {
       _offRouteSamples = 0;
       if (_lastUiRefreshAt == null ||
@@ -706,7 +987,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
       }
       return;
     }
-    final rawSpeed = position.speed.isFinite
+    final rawSpeed = !resetsStalePosition && position.speed.isFinite
         ? math.max(0.0, position.speed * 3.6).toDouble()
         : 0.0;
     final smoothedSpeed = _smoothSpeed(rawSpeed, position);
@@ -828,7 +1109,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
       target: target,
       // Respect a rider-selected zoom level. GPS follow still recentres on
       // the bike, but must not reset the zoom after every location update.
-      zoom: (_manualMapZoom ?? (_navigating ? navigationZoom : 17.8))
+      zoom: (_manualMapZoom ?? (_navigating ? navigationZoom : 17.0))
           .clamp(14.0, 21.0)
           .toDouble(),
       tilt: _is3d ? (_navigating ? 62 : 55) : 0,
@@ -879,7 +1160,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
     } else if (_map != null) {
       await _map!.moveCamera(
         CameraUpdate.newCameraPosition(
-          CameraPosition(target: _demoCenter, zoom: 17.8, tilt: _is3d ? 55 : 0),
+          CameraPosition(target: _demoCenter, zoom: 15.0, tilt: _is3d ? 55 : 0),
         ),
       );
     }
@@ -1741,9 +2022,11 @@ class _CockpitScreenState extends State<CockpitScreen> {
     final target = position == null
         ? _demoCenter
         : LatLng(position.latitude, position.longitude);
-    final zoom = (_manualMapZoom ?? (_navigating ? 18.5 : 17.8))
-        .clamp(14.0, 21.0)
-        .toDouble();
+    final zoom =
+        (_manualMapZoom ??
+                (_navigating ? 18.5 : (position == null ? 15.0 : 17.0)))
+            .clamp(14.0, 21.0)
+            .toDouble();
     setState(() {
       _followRide = false;
       _is3d = false;
@@ -3064,6 +3347,8 @@ class _CockpitScreenState extends State<CockpitScreen> {
         _routePreviewMode = previewOnly;
         _followRide = true;
         _navigationPage = 0;
+        _mapMode = true;
+        _musicMode = false;
       });
 
       // Do not fit the entire route into the viewport here: that zooms the
@@ -3775,12 +4060,12 @@ class _CockpitScreenState extends State<CockpitScreen> {
     final detail = _maneuverDetail(step);
 
     return Container(
-      constraints: const BoxConstraints(minHeight: 66, maxHeight: 72),
-      padding: const EdgeInsets.fromLTRB(8, 6, 4, 6),
+      constraints: const BoxConstraints(minHeight: 62, maxHeight: 70),
+      padding: const EdgeInsets.fromLTRB(7, 6, 3, 6),
       decoration: BoxDecoration(
         color: const Color(0xF20B1720),
         borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: _accent.withValues(alpha: .65), width: 1.1),
+        border: Border.all(color: _accent.withValues(alpha: .7), width: 1.1),
         boxShadow: const [
           BoxShadow(
             color: Color(0x66000000),
@@ -3792,15 +4077,19 @@ class _CockpitScreenState extends State<CockpitScreen> {
       child: Row(
         children: [
           Container(
-            width: 48,
-            height: 52,
+            width: 42,
+            height: 48,
             decoration: BoxDecoration(
-              color: const Color(0xFF1267D6),
+              gradient: const LinearGradient(
+                colors: [Color(0xFF2189E8), Color(0xFF1252A0)],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
               borderRadius: BorderRadius.circular(10),
             ),
-            child: Icon(_maneuverIcon(step), color: Colors.white, size: 29),
+            child: Icon(_maneuverIcon(step), color: Colors.white, size: 27),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 7),
           Expanded(
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
@@ -3810,11 +4099,10 @@ class _CockpitScreenState extends State<CockpitScreen> {
                 const Text(
                   'NEXT TURN',
                   maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     color: _accent,
                     fontWeight: FontWeight.w900,
-                    fontSize: 8,
+                    fontSize: 7,
                     letterSpacing: 1,
                   ),
                 ),
@@ -3825,7 +4113,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                   style: const TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w900,
-                    fontSize: 16,
+                    fontSize: 14,
                     height: 1.05,
                   ),
                 ),
@@ -3835,17 +4123,16 @@ class _CockpitScreenState extends State<CockpitScreen> {
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     color: Color(0xFF9EB0BF),
-                    fontSize: 8,
+                    fontSize: 7,
                     fontWeight: FontWeight.w700,
-                    fontFeatures: [FontFeature.tabularFigures()],
                   ),
                 ),
               ],
             ),
           ),
+          const SizedBox(width: 5),
+          Container(width: 1, height: 38, color: const Color(0xFF344957)),
           const SizedBox(width: 6),
-          Container(width: 1, height: 42, color: const Color(0xFF344957)),
-          const SizedBox(width: 7),
           Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -3854,7 +4141,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                 style: const TextStyle(
                   color: Colors.white,
                   fontWeight: FontWeight.w900,
-                  fontSize: 18,
+                  fontSize: 16,
                   height: 1,
                   fontFeatures: [FontFeature.tabularFigures()],
                 ),
@@ -3866,7 +4153,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                   color: _accent,
                   fontSize: 7,
                   fontWeight: FontWeight.w900,
-                  letterSpacing: .8,
+                  letterSpacing: .7,
                 ),
               ),
             ],
@@ -3874,9 +4161,9 @@ class _CockpitScreenState extends State<CockpitScreen> {
           IconButton(
             tooltip: 'End navigation',
             onPressed: _stopNavigation,
-            icon: const Icon(Icons.close_rounded, color: _muted, size: 18),
+            icon: const Icon(Icons.close_rounded, color: _muted, size: 17),
             visualDensity: VisualDensity.compact,
-            constraints: const BoxConstraints.tightFor(width: 28, height: 32),
+            constraints: const BoxConstraints.tightFor(width: 26, height: 30),
             padding: EdgeInsets.zero,
           ),
         ],
@@ -3915,71 +4202,534 @@ class _CockpitScreenState extends State<CockpitScreen> {
     unawaited(_turnTts.stop());
   }
 
-  void _showRideHistory() {
-    showDialog<void>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: _panel,
-        title: const Text(
-          'RIDE HISTORY',
-          style: TextStyle(fontWeight: FontWeight.w900, letterSpacing: 1.4),
+  double _rideNumber(Map<String, dynamic> ride, String key) {
+    final value = ride[key];
+    return value is num ? value.toDouble() : 0;
+  }
+
+  String _rideDurationLabel(int seconds) {
+    final duration = Duration(seconds: seconds);
+    final hours = duration.inHours;
+    final minutes = duration.inMinutes.remainder(60);
+    if (hours > 0) return '${hours}h ${minutes}m';
+    return '${duration.inMinutes} min';
+  }
+
+  Widget _historyStat(String label, String value, {IconData? icon}) {
+    return Expanded(
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: .035),
+          borderRadius: BorderRadius.circular(13),
+          border: Border.all(color: const Color(0xFF263947)),
         ),
-        content: SizedBox(
-          width: 480,
-          height: 300,
-          child: _history.isEmpty
-              ? const Center(
-                  child: Text(
-                    'No completed rides yet.',
-                    style: TextStyle(color: _muted),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: 12, color: _accent),
+                  const SizedBox(width: 5),
+                ],
+                Text(
+                  label,
+                  style: const TextStyle(
+                    color: _muted,
+                    fontSize: 8,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 1,
                   ),
-                )
-              : ListView.separated(
-                  itemCount: _history.length,
-                  separatorBuilder: (_, __) =>
-                      const Divider(color: Color(0xFF263440)),
-                  itemBuilder: (_, i) {
-                    final ride = _history[i];
-                    final date = DateTime.tryParse(
-                      ride['date']?.toString() ?? '',
-                    )?.toLocal();
-                    final km = ((ride['distanceMeters'] as num? ?? 0) / 1000)
-                        .toStringAsFixed(1);
-                    final mins = ((ride['durationSeconds'] as num? ?? 0) / 60)
-                        .round();
-                    return ListTile(
-                      dense: true,
-                      leading: const Icon(Icons.route_rounded, color: _accent),
-                      title: Text(ride['destination']?.toString() ?? 'Ride'),
-                      subtitle: Text('${date ?? ''} · $mins min'),
-                      trailing: Text(
-                        '$km km',
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                    );
-                  },
                 ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('CLOSE'),
-          ),
-          if (_history.isNotEmpty)
-            TextButton(
-              onPressed: () async {
-                setState(() => _history.clear());
-                await _saveHistory();
-                if (ctx.mounted) Navigator.pop(ctx);
-              },
-              child: const Text('CLEAR HISTORY'),
+              ],
             ),
+            const SizedBox(height: 4),
+            Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 15,
+                fontWeight: FontWeight.w900,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _rideHistoryCard(BuildContext context, Map<String, dynamic> ride) {
+    final date = DateTime.tryParse(ride['date']?.toString() ?? '')?.toLocal();
+    final distanceKm = _rideNumber(ride, 'distanceMeters') / 1000;
+    final durationSeconds = _rideNumber(ride, 'durationSeconds').round();
+    final averageSpeed = _rideNumber(ride, 'averageSpeed');
+    final maxSpeed = _rideNumber(ride, 'maxSpeed');
+    final destination = ride['destination']?.toString().trim();
+
+    return Container(
+      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101A23),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF263947)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: _accent.withValues(alpha: .1),
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Icon(Icons.route_rounded, color: _accent),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      destination == null || destination.isEmpty
+                          ? 'Free ride'
+                          : destination,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w800,
+                        fontSize: 13,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      date == null
+                          ? 'Date unavailable'
+                          : '${MaterialLocalizations.of(context).formatMediumDate(date)} · ${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(date))}',
+                      style: const TextStyle(color: _muted, fontSize: 10),
+                    ),
+                  ],
+                ),
+              ),
+              TextButton.icon(
+                onPressed: () => _shareRideStats(ride),
+                icon: const Icon(Icons.ios_share_rounded, size: 16),
+                label: const Text('SHARE'),
+                style: TextButton.styleFrom(
+                  foregroundColor: _accent,
+                  textStyle: const TextStyle(
+                    fontSize: 9,
+                    fontWeight: FontWeight.w900,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              _historyStat(
+                'DISTANCE',
+                '${distanceKm.toStringAsFixed(1)} km',
+                icon: Icons.route_rounded,
+              ),
+              const SizedBox(width: 8),
+              _historyStat(
+                'TIME',
+                _rideDurationLabel(durationSeconds),
+                icon: Icons.timer_outlined,
+              ),
+              const SizedBox(width: 8),
+              _historyStat(
+                'AVG / MAX',
+                '${averageSpeed.round()} / ${maxSpeed.round()} km/h',
+                icon: Icons.speed_rounded,
+              ),
+            ],
+          ),
         ],
       ),
     );
+  }
+
+  void _showRideHistory() {
+    showDialog<void>(
+      context: context,
+      builder: (dialogContext) {
+        final size = MediaQuery.sizeOf(dialogContext);
+        final totalDistanceKm =
+            _history.fold<double>(
+              0,
+              (sum, ride) => sum + _rideNumber(ride, 'distanceMeters'),
+            ) /
+            1000;
+        final totalDurationSeconds = _history.fold<int>(
+          0,
+          (sum, ride) => sum + _rideNumber(ride, 'durationSeconds').round(),
+        );
+        return Dialog(
+          backgroundColor: Colors.transparent,
+          insetPadding: const EdgeInsets.symmetric(
+            horizontal: 24,
+            vertical: 18,
+          ),
+          child: Container(
+            width: math.min(760.0, size.width - 48).toDouble(),
+            height: math.min(620.0, size.height - 36).toDouble(),
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: _panel,
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: const Color(0xFF2D4656)),
+              boxShadow: const [
+                BoxShadow(
+                  color: Colors.black54,
+                  blurRadius: 28,
+                  offset: Offset(0, 12),
+                ),
+              ],
+            ),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 42,
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: _accent.withValues(alpha: .12),
+                        borderRadius: BorderRadius.circular(13),
+                      ),
+                      child: const Icon(Icons.history_rounded, color: _accent),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            'RECENT RIDES',
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 16,
+                              fontWeight: FontWeight.w900,
+                              letterSpacing: 1.3,
+                            ),
+                          ),
+                          Text(
+                            '${_history.length} saved ${_history.length == 1 ? 'ride' : 'rides'}',
+                            style: const TextStyle(color: _muted, fontSize: 10),
+                          ),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close ride history',
+                      onPressed: () => Navigator.pop(dialogContext),
+                      icon: const Icon(Icons.close_rounded, color: _muted),
+                    ),
+                  ],
+                ),
+                if (_history.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  Row(
+                    children: [
+                      _historyStat(
+                        'TOTAL DISTANCE',
+                        '${totalDistanceKm.toStringAsFixed(1)} km',
+                      ),
+                      const SizedBox(width: 8),
+                      _historyStat(
+                        'TOTAL TIME',
+                        _rideDurationLabel(totalDurationSeconds),
+                      ),
+                      const SizedBox(width: 8),
+                      _historyStat('RIDES', '${_history.length}'),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Expanded(
+                  child: _history.isEmpty
+                      ? Center(
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.route_rounded,
+                                size: 38,
+                                color: _muted,
+                              ),
+                              const SizedBox(height: 10),
+                              const Text(
+                                'No completed rides yet',
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              const Text(
+                                'End a ride to see its stats here.',
+                                style: TextStyle(color: _muted, fontSize: 11),
+                              ),
+                            ],
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.only(top: 2),
+                          itemCount: _history.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 8),
+                          itemBuilder: (context, index) =>
+                              _rideHistoryCard(context, _history[index]),
+                        ),
+                ),
+                if (_history.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: TextButton.icon(
+                      onPressed: () async {
+                        setState(() => _history.clear());
+                        await _saveHistory();
+                        if (dialogContext.mounted) {
+                          Navigator.pop(dialogContext);
+                        }
+                      },
+                      icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                      label: const Text('CLEAR HISTORY'),
+                      style: TextButton.styleFrom(
+                        foregroundColor: const Color(0xFFFF8A80),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<Uint8List> _createRideStatsImage(Map<String, dynamic> ride) async {
+    const width = 1200.0;
+    const height = 675.0;
+    final recorder = ui.PictureRecorder();
+    final canvas = ui.Canvas(recorder);
+    final bounds = Rect.fromLTWH(0, 0, width, height);
+    canvas.drawRect(
+      bounds,
+      Paint()
+        ..shader = const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF17303D), Color(0xFF0A1118), Color(0xFF070B10)],
+        ).createShader(bounds),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        const Rect.fromLTWH(44, 42, width - 88, height - 84),
+        const Radius.circular(34),
+      ),
+      Paint()..color = const Color(0xE9111A23),
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        const Rect.fromLTWH(44, 42, width - 88, height - 84),
+        const Radius.circular(34),
+      ),
+      Paint()
+        ..color = _accent.withValues(alpha: .45)
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 2,
+    );
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        const Rect.fromLTWH(80, 95, 8, 58),
+        const Radius.circular(4),
+      ),
+      Paint()..color = _accent,
+    );
+
+    void drawText(
+      String text, {
+      required double x,
+      required double y,
+      required double maxWidth,
+      required double fontSize,
+      required Color color,
+      FontWeight fontWeight = FontWeight.w700,
+      double letterSpacing = 0,
+      int maxLines = 1,
+    }) {
+      final painter = TextPainter(
+        text: TextSpan(
+          text: text,
+          style: TextStyle(
+            color: color,
+            fontSize: fontSize,
+            fontWeight: fontWeight,
+            letterSpacing: letterSpacing,
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+        maxLines: maxLines,
+        ellipsis: '…',
+      )..layout(maxWidth: maxWidth);
+      painter.paint(canvas, Offset(x, y));
+    }
+
+    final destination = ride['destination']?.toString().trim();
+    final date = DateTime.tryParse(ride['date']?.toString() ?? '')?.toLocal();
+    final distanceKm = _rideNumber(ride, 'distanceMeters') / 1000;
+    final durationSeconds = _rideNumber(ride, 'durationSeconds').round();
+    final averageSpeed = _rideNumber(ride, 'averageSpeed');
+    final maxSpeed = _rideNumber(ride, 'maxSpeed');
+    final dateLabel = date == null
+        ? 'RIDE RECAP'
+        : '${date.day.toString().padLeft(2, '0')}/${date.month.toString().padLeft(2, '0')}/${date.year}';
+
+    drawText(
+      'RIDE TFT',
+      x: 104,
+      y: 82,
+      maxWidth: 350,
+      fontSize: 22,
+      color: _accent,
+      fontWeight: FontWeight.w900,
+      letterSpacing: 3,
+    );
+    drawText(
+      dateLabel,
+      x: 820,
+      y: 88,
+      maxWidth: 270,
+      fontSize: 18,
+      color: _muted,
+      fontWeight: FontWeight.w700,
+    );
+    drawText(
+      destination == null || destination.isEmpty ? 'Free ride' : destination,
+      x: 104,
+      y: 174,
+      maxWidth: 980,
+      fontSize: 40,
+      color: Colors.white,
+      fontWeight: FontWeight.w900,
+    );
+    drawText(
+      '${distanceKm.toStringAsFixed(1)}',
+      x: 104,
+      y: 250,
+      maxWidth: 430,
+      fontSize: 104,
+      color: Colors.white,
+      fontWeight: FontWeight.w900,
+      letterSpacing: -3,
+    );
+    drawText(
+      'KM',
+      x: 108,
+      y: 370,
+      maxWidth: 160,
+      fontSize: 22,
+      color: _accent,
+      fontWeight: FontWeight.w900,
+      letterSpacing: 3,
+    );
+
+    void drawMetric(String label, String value, double y) {
+      drawText(
+        label,
+        x: 640,
+        y: y,
+        maxWidth: 450,
+        fontSize: 15,
+        color: _muted,
+        fontWeight: FontWeight.w800,
+        letterSpacing: 2,
+      );
+      drawText(
+        value,
+        x: 640,
+        y: y + 26,
+        maxWidth: 450,
+        fontSize: 32,
+        color: Colors.white,
+        fontWeight: FontWeight.w900,
+      );
+    }
+
+    drawMetric('RIDE TIME', _rideDurationLabel(durationSeconds), 250);
+    drawMetric('AVERAGE SPEED', '${averageSpeed.round()} km/h', 350);
+    drawMetric('MAX SPEED', '${maxSpeed.round()} km/h', 450);
+
+    canvas.drawLine(
+      const Offset(104, 542),
+      const Offset(1096, 542),
+      Paint()
+        ..color = const Color(0xFF304652)
+        ..strokeWidth = 2,
+    );
+    drawText(
+      'RIDE SMART. STAY SAFE.',
+      x: 104,
+      y: 565,
+      maxWidth: 600,
+      fontSize: 14,
+      color: _muted,
+      fontWeight: FontWeight.w800,
+      letterSpacing: 2,
+    );
+
+    final picture = recorder.endRecording();
+    final image = await picture.toImage(width.round(), height.round());
+    picture.dispose();
+    final ByteData? byteData;
+    try {
+      byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+    } finally {
+      image.dispose();
+    }
+    if (byteData == null) {
+      throw StateError('Could not encode ride stats image.');
+    }
+    return byteData.buffer.asUint8List(
+      byteData.offsetInBytes,
+      byteData.lengthInBytes,
+    );
+  }
+
+  Future<void> _shareRideStats(Map<String, dynamic> ride) async {
+    try {
+      final image = await _createRideStatsImage(ride);
+      final destination = ride['destination']?.toString().trim();
+      final result = await SharePlus.instance.share(
+        ShareParams(
+          title: 'Ride stats',
+          text:
+              'Ride stats${destination == null || destination.isEmpty ? '' : ' · $destination'}',
+          files: [XFile.fromData(image, mimeType: 'image/png')],
+          fileNameOverrides: [
+            'ride-stats-${DateTime.now().millisecondsSinceEpoch}.png',
+          ],
+        ),
+      );
+      if (result.status == ShareResultStatus.unavailable) {
+        _showMessage('No apps are available to share the ride image.');
+      }
+    } catch (error) {
+      _showMessage('Could not share ride stats: $error');
+    }
   }
 
   void _showMessage(String message) {
@@ -3993,11 +4743,284 @@ class _CockpitScreenState extends State<CockpitScreen> {
     );
   }
 
-  void _moveTrack(int direction) {
-    setState(
-      () => _trackIndex =
-          (_trackIndex + direction + _tracks.length) % _tracks.length,
+  Future<void> _loadLocalSongs() async {
+    if (_musicLoading) return;
+    setState(() => _musicLoading = true);
+    try {
+      final granted =
+          await _localAudioChannel.invokeMethod<bool>(
+            'requestAudioPermission',
+          ) ??
+          false;
+      if (!granted) {
+        if (mounted) {
+          setState(() {
+            _musicPermissionDenied = true;
+            _songs = [];
+          });
+        }
+        return;
+      }
+
+      final result = await _localAudioChannel.invokeMethod<List<dynamic>>(
+        'queryAudio',
+      );
+      final songs = (result ?? const <dynamic>[])
+          .map(
+            (item) =>
+                LocalAudioSong.fromMap(Map<String, dynamic>.from(item as Map)),
+          )
+          .where((song) => song.uri.isNotEmpty)
+          .toList();
+      if (mounted) {
+        setState(() {
+          _musicPermissionDenied = false;
+          _songs = songs;
+        });
+      }
+    } catch (error) {
+      _showMessage('Could not load local music: $error');
+    } finally {
+      if (mounted) setState(() => _musicLoading = false);
+    }
+  }
+
+  Future<void> _loadMusicPlaylists() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString('local_music_playlists_v1');
+      if (raw != null) {
+        final decoded = jsonDecode(raw);
+        if (decoded is! List) {
+          throw const FormatException('Saved playlists are not a list.');
+        }
+        final playlists = decoded
+            .whereType<Map>()
+            .map(
+              (item) =>
+                  LocalMusicPlaylist.fromMap(Map<String, dynamic>.from(item)),
+            )
+            .where(
+              (playlist) => playlist.id.isNotEmpty && playlist.name.isNotEmpty,
+            )
+            .toList();
+        if (mounted) setState(() => _musicPlaylists = playlists);
+      }
+    } catch (error) {
+      _showMessage('Could not load playlists: $error');
+    } finally {
+      if (mounted) setState(() => _musicPlaylistsLoading = false);
+    }
+  }
+
+  Future<void> _saveMusicPlaylists() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(
+        'local_music_playlists_v1',
+        jsonEncode(
+          _musicPlaylists.map((playlist) => playlist.toJson()).toList(),
+        ),
+      );
+    } catch (error) {
+      _showMessage('Could not save playlists: $error');
+    }
+  }
+
+  List<LocalAudioSong> _songsInPlaylist(LocalMusicPlaylist playlist) {
+    final songsById = {for (final song in _songs) song.id: song};
+    return playlist.songIds
+        .map((id) => songsById[id])
+        .whereType<LocalAudioSong>()
+        .toList();
+  }
+
+  Future<void> _playLocalSong(int index) => _playLocalQueue(_songs, index);
+
+  Future<void> _playPlaylistSong(LocalMusicPlaylist playlist, int index) async {
+    await _playLocalQueue(_songsInPlaylist(playlist), index);
+  }
+
+  Future<void> _playLocalQueue(List<LocalAudioSong> songs, int index) async {
+    final queue = songs.where((song) => song.uri.isNotEmpty).toList();
+    if (index < 0 || index >= queue.length) return;
+    if (queue.isEmpty) return;
+    try {
+      _activeLocalQueue = queue;
+      await _audioPlayer.setAudioSources(
+        queue
+            .map(
+              (song) => AudioSource.uri(
+                Uri.parse(song.uri),
+                tag: MediaItem(
+                  id: song.id,
+                  title: song.title,
+                  artist: song.artist,
+                  album: song.album,
+                  duration: Duration(milliseconds: song.duration),
+                ),
+              ),
+            )
+            .toList(),
+        initialIndex: index,
+      );
+      await _audioPlayer.play();
+    } catch (error) {
+      _showMessage('Could not play this song: $error');
+    }
+  }
+
+  Future<void> _toggleLocalPlayback() async {
+    try {
+      if (_audioPlayer.playing) {
+        await _audioPlayer.pause();
+      } else if (_audioPlayer.audioSource == null &&
+          (_activeLocalQueue.isNotEmpty || _songs.isNotEmpty)) {
+        await _playLocalQueue(
+          _activeLocalQueue.isNotEmpty ? _activeLocalQueue : _songs,
+          0,
+        );
+      } else {
+        await _audioPlayer.play();
+      }
+    } catch (error) {
+      _showMessage('Playback error: $error');
+    }
+  }
+
+  Future<void> _cycleRepeatMode() async {
+    final nextMode = switch (_audioPlayer.loopMode) {
+      LoopMode.off => LoopMode.all,
+      LoopMode.all => LoopMode.one,
+      LoopMode.one => LoopMode.off,
+    };
+    try {
+      await _audioPlayer.setLoopMode(nextMode);
+    } catch (error) {
+      _showMessage('Could not change repeat mode: $error');
+    }
+  }
+
+  Future<void> _toggleShuffle() async {
+    try {
+      await _audioPlayer.setShuffleModeEnabled(
+        !_audioPlayer.shuffleModeEnabled,
+      );
+    } catch (error) {
+      _showMessage('Could not change shuffle mode: $error');
+    }
+  }
+
+  Future<void> _createMusicPlaylist() async {
+    if (_musicPlaylistsLoading) {
+      _showMessage('Your playlists are still loading.');
+      return;
+    }
+    if (_songs.isEmpty) {
+      _showMessage('Load songs from your phone before creating a playlist.');
+      return;
+    }
+
+    final playlist = await showDialog<LocalMusicPlaylist>(
+      context: context,
+      builder: (_) => _CreatePlaylistDialog(songs: _songs),
     );
+    if (playlist == null || !mounted) return;
+    setState(() {
+      _musicPlaylists.insert(0, playlist);
+      _localLibraryTab = 1;
+      _selectedPlaylistId = playlist.id;
+    });
+    await _saveMusicPlaylists();
+  }
+
+  Future<void> _deleteMusicPlaylist(LocalMusicPlaylist playlist) async {
+    final shouldDelete = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: _panel,
+        title: const Text('DELETE PLAYLIST?'),
+        content: Text('Remove "${playlist.name}" from your playlists?'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('CANCEL'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('DELETE'),
+          ),
+        ],
+      ),
+    );
+    if (shouldDelete != true) return;
+    setState(() {
+      _musicPlaylists.removeWhere((item) => item.id == playlist.id);
+      if (_selectedPlaylistId == playlist.id) _selectedPlaylistId = null;
+    });
+    await _saveMusicPlaylists();
+  }
+
+  Future<void> _listenToExternalMedia() async {
+    _mediaSubscriptions.add(
+      _externalMediaService.mediaStream.listen((data) {
+        if (!mounted || data == null) return;
+        setState(() => _externalMedia = data.mediaInfo);
+      }, onError: (_) {}),
+    );
+    _mediaSubscriptions.add(
+      _externalMediaService.positionStream.listen((data) {
+        if (!mounted || data == null) return;
+        setState(() => _externalPosition = data);
+      }, onError: (_) {}),
+    );
+    await _refreshExternalMediaPermission();
+  }
+
+  Future<void> _refreshExternalMediaPermission() async {
+    try {
+      final granted = await _externalMediaService.hasPermission();
+      if (mounted) setState(() => _externalMediaPermission = granted);
+      if (granted) {
+        final media = await _externalMediaService.getCurrentMedia();
+        final position = await _externalMediaService.positionStream.first
+            .timeout(const Duration(seconds: 2), onTimeout: () => null);
+        if (mounted) {
+          setState(() {
+            _externalMedia = media;
+            _externalPosition = position;
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _requestExternalMediaPermission() async {
+    setState(() => _externalMediaLoading = true);
+    try {
+      await _externalMediaService.openSettings();
+      await _refreshExternalMediaPermission();
+    } catch (error) {
+      _showMessage('Could not open media access settings: $error');
+    } finally {
+      if (mounted) setState(() => _externalMediaLoading = false);
+    }
+  }
+
+  void _switchMusicScreen() {
+    setState(() {
+      _musicMode = true;
+      _mapMode = false;
+    });
+    if (_songs.isEmpty && !_musicPermissionDenied) unawaited(_loadLocalSongs());
+    unawaited(_refreshExternalMediaPermission());
+  }
+
+  String _musicTime(Duration? duration) {
+    if (duration == null || duration.isNegative) return '0:00';
+    final minutes = duration.inMinutes;
+    final seconds = (duration.inSeconds % 60).toString().padLeft(2, '0');
+    return '$minutes:$seconds';
   }
 
   String get _clock {
@@ -4062,138 +5085,1594 @@ class _CockpitScreenState extends State<CockpitScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      // The destination dialog handles keyboard insets itself. Keeping the
-      // cockpit viewport stable prevents the dashboard behind it from being
-      // squeezed into a few pixels when the landscape keyboard appears.
       resizeToAvoidBottomInset: false,
       body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            if (_navigating || _routePreviewMode) {
-              return _buildActiveNavigationLayout(constraints);
-            }
-            final width = constraints.maxWidth;
-            final compact = width < 760 || constraints.maxHeight < 460;
-            // The map remains the primary, permanently visible surface. The
-            // dashboard to its right is an independent horizontal strip so
-            // controls never get squeezed into narrow columns.
-            // Keep the map as the primary surface while reserving enough
-            // width for the complete dashboard (speed/trip + compass/telemetry).
-            // This avoids leaving the second card clipped off-screen on phones.
-            final mapWidth = (width * (compact ? 0.52 : 0.56))
-                .clamp(0.0, width)
-                .toDouble();
-            return Padding(
-              padding: EdgeInsets.fromLTRB(
-                compact ? 6 : 10,
-                compact ? 4 : 7,
-                compact ? 6 : 10,
-                compact ? 5 : 8,
-              ),
-              child: Column(
-                children: [
-                  _buildTopBar(compact),
-                  SizedBox(height: compact ? 5 : 8),
-                  Expanded(
-                    child: Row(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        SizedBox(width: mapWidth, child: _buildMapPanel()),
-                        SizedBox(width: compact ? 6 : 8),
-                        Expanded(
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(15),
-                            child: Container(
-                              decoration: BoxDecoration(
-                                color: const Color(0xFF0B1219),
-                                border: Border.all(
-                                  color: const Color(0xFF253440),
-                                ),
-                                borderRadius: BorderRadius.circular(15),
-                              ),
-                              child: Scrollbar(
-                                controller: _dashboardScrollController,
-                                thumbVisibility: true,
-                                child: SingleChildScrollView(
-                                  controller: _dashboardScrollController,
-                                  scrollDirection: Axis.horizontal,
-                                  physics: const BouncingScrollPhysics(),
-                                  padding: EdgeInsets.all(compact ? 6 : 8),
-                                  child: Row(
-                                    children: [
-                                      SizedBox(
-                                        width: compact ? 150 : 190,
-                                        child: _buildSpeedPanel(compact),
-                                      ),
-                                      SizedBox(width: compact ? 6 : 8),
-                                      SizedBox(
-                                        width: compact ? 135 : 165,
-                                        child: _buildTelemetryPanel(compact),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  // Keep media and ride-session controls available during
-                  // navigation too; the compact bar preserves cockpit features.
-                  SizedBox(height: compact ? 5 : 8),
-                  _buildBottomBar(compact),
-                ],
-              ),
-            );
-          },
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 220),
+          switchInCurve: Curves.easeOut,
+          switchOutCurve: Curves.easeIn,
+          child: _musicMode
+              ? KeyedSubtree(
+                  key: const ValueKey('music-screen'),
+                  child: _buildMusicScreen(),
+                )
+              : _mapMode
+              ? KeyedSubtree(
+                  key: const ValueKey('map-screen'),
+                  child: _buildFullMapScreen(),
+                )
+              : KeyedSubtree(
+                  key: const ValueKey('main-tft-screen'),
+                  child: _buildMainTftScreen(),
+                ),
         ),
       ),
     );
   }
 
-  Widget _buildActiveNavigationLayout(BoxConstraints constraints) {
-    final compact = constraints.maxHeight < 430;
-    return Padding(
-      padding: EdgeInsets.fromLTRB(8, compact ? 3 : 6, 8, compact ? 3 : 6),
-      child: Column(
-        children: [
-          _buildTopBar(true),
-          const SizedBox(height: 5),
-          Expanded(
-            child: PageView(
-              controller: _navigationPageController,
-              onPageChanged: (page) => setState(() => _navigationPage = page),
-              children: [
-                _buildMapPanel(),
-                _buildNavigationDashboardPage(compact),
-              ],
+  // All three screens share this state, so GPS, routes, trip data and the
+  // audio player remain alive while the rider changes views.
+  void _switchScreen({required bool showMap}) {
+    if (_mapMode == showMap && !_musicMode) return;
+    setState(() {
+      _mapMode = showMap;
+      _musicMode = false;
+    });
+    if (showMap && _position != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _lastCameraUpdateAt = null;
+        _updateFollowCamera(_position!, force: true);
+      });
+    }
+  }
+
+  Widget _screenSwitchButton({required bool showMap, bool compact = false}) {
+    final label = showMap ? 'MAP' : 'RIDE';
+    final icon = showMap ? Icons.map_rounded : Icons.speed_rounded;
+    return Material(
+      color: const Color(0xE9101D27),
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        onTap: () => _switchScreen(showMap: showMap),
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          width: compact ? 54 : 66,
+          padding: EdgeInsets.symmetric(vertical: compact ? 10 : 13),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: _accent.withValues(alpha: .55)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(icon, color: _accent, size: compact ? 20 : 23),
+              const SizedBox(height: 4),
+              Text(
+                label,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 9,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 1.2,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _musicScreenButton({bool compact = false}) {
+    return Material(
+      color: const Color(0xE9101D27),
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        onTap: _switchMusicScreen,
+        borderRadius: BorderRadius.circular(18),
+        child: Container(
+          width: compact ? 54 : 66,
+          padding: EdgeInsets.symmetric(vertical: compact ? 10 : 13),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: _accent.withValues(alpha: .55)),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.library_music_rounded,
+                color: _accent,
+                size: compact ? 20 : 23,
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                'MUSIC',
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 9,
+                  fontWeight: FontWeight.w900,
+                  letterSpacing: 1.2,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildMainTftScreen() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth;
+        final h = constraints.maxHeight;
+        final compact = h < 390 || w < 700;
+        final compactHeader = w < 620;
+        final speedSize = math
+            .min(h * (compact ? .52 : .61), w * .255)
+            .clamp(76.0, 310.0)
+            .toDouble();
+        final speed = _gpsAvailable ? _speedKmh.toStringAsFixed(0) : '--';
+        final heading = _effectiveHeading;
+        final headingText = heading == null ? '--' : '${heading.round()}°';
+        final average = _rideStartedAt == null || _rideSeconds == 0
+            ? '--'
+            : (_tripMeters / _rideSeconds * 3.6).toStringAsFixed(0);
+        final maxSpeed = _gpsAvailable ? _maxSpeedKmh.toStringAsFixed(0) : '--';
+
+        Widget metric(String label, String value, {String? unit}) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: const TextStyle(
+                  color: _muted,
+                  fontSize: 9,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 1.8,
+                ),
+              ),
+              const SizedBox(height: 5),
+              RichText(
+                text: TextSpan(
+                  children: [
+                    TextSpan(
+                      text: value,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                    if (unit != null)
+                      TextSpan(
+                        text: ' $unit',
+                        style: const TextStyle(
+                          color: _muted,
+                          fontSize: 9,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          );
+        }
+
+        return Stack(
+          children: [
+            Positioned.fill(
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  gradient: RadialGradient(
+                    center: Alignment(0, -.12),
+                    radius: 1.05,
+                    colors: [Color(0xFF14232E), Color(0xFF080D12), _bg],
+                    stops: [0, .58, 1],
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: 28,
+              right: 108,
+              top: 18,
+              child: Row(
+                children: [
+                  const Icon(Icons.speed_rounded, color: _accent, size: 21),
+                  const SizedBox(width: 8),
+                  const Text(
+                    'RIDE TFT',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 2.8,
+                    ),
+                  ),
+                  const SizedBox(width: 18),
+                  IconButton(
+                    tooltip: 'Ride history',
+                    onPressed: _showRideHistory,
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 34,
+                      height: 34,
+                    ),
+                    padding: EdgeInsets.zero,
+                    icon: const Icon(
+                      Icons.history_rounded,
+                      color: _muted,
+                      size: 19,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.circle,
+                    size: 7,
+                    color: _gpsAvailable
+                        ? const Color(0xFF58D6A4)
+                        : const Color(0xFFFFC36E),
+                  ),
+                  const SizedBox(width: 6),
+                  if (!compactHeader)
+                    Text(
+                      _gpsAvailable
+                          ? 'GPS CONNECTED'
+                          : (_locationPermissionDenied
+                                ? 'LOCATION PERMISSION'
+                                : 'WAITING FOR GPS'),
+                      style: const TextStyle(
+                        color: _muted,
+                        fontSize: 9,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: 1,
+                      ),
+                    ),
+                  const Spacer(),
+                  if (_weatherText != null && !compactHeader) ...[
+                    const Icon(Icons.cloud_rounded, color: _muted, size: 15),
+                    const SizedBox(width: 5),
+                    Text(
+                      _weatherText!,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 18),
+                  ],
+                  Text(
+                    _clock,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              left: 30,
+              top: 76,
+              bottom: 76,
+              width: compact ? 112 : 150,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  metric('COMPASS', headingText, unit: _cardinal(heading)),
+                  metric(
+                    'TRIP',
+                    (_tripMeters / 1000).toStringAsFixed(1),
+                    unit: 'KM',
+                  ),
+                  metric('AVERAGE', average, unit: 'KM/H'),
+                  metric('MAX SPEED', maxSpeed, unit: 'KM/H'),
+                ],
+              ),
+            ),
+            Positioned(
+              left: compact ? 125 : 190,
+              right: compact ? 115 : 150,
+              top: 64,
+              bottom: 70,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Text(
+                    'LIVE SPEED',
+                    style: TextStyle(
+                      color: _accent.withValues(alpha: .85),
+                      fontSize: 10,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 3.2,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      speed,
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: speedSize,
+                        height: .86,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: -speedSize * .055,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  const Text(
+                    'KM/H',
+                    style: TextStyle(
+                      color: _muted,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 4,
+                    ),
+                  ),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: math.min(w * .27, 250).toDouble(),
+                    child: _speedArc(),
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              right: 112,
+              top: 78,
+              bottom: 78,
+              width: compact ? 112 : 155,
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  metric('FUEL', '${_fuelLevelPercent.round()}', unit: '%'),
+                  metric(
+                    'EST. RANGE',
+                    '${_estimatedRangeKm.round()}',
+                    unit: 'KM',
+                  ),
+                  metric(
+                    'RIDE TIME',
+                    _rideStartedAt == null ? '--:--' : _duration,
+                  ),
+                  metric(
+                    'SPEED LIMIT',
+                    _speedLimitKmh?.round().toString() ?? '--',
+                    unit: 'KM/H',
+                  ),
+                ],
+              ),
+            ),
+            Positioned(
+              left: 30,
+              bottom: 18,
+              child: FilledButton(
+                onPressed: _toggleRide,
+                style: FilledButton.styleFrom(
+                  backgroundColor: _rideStartedAt == null
+                      ? const Color(0xFF087F70)
+                      : const Color(0xFF8B3439),
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 10,
+                  ),
+                ),
+                child: Text(_rideStartedAt == null ? 'START RIDE' : 'END RIDE'),
+              ),
+            ),
+            Positioned(
+              right: 18,
+              top: 0,
+              bottom: 0,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _screenSwitchButton(showMap: true),
+                    const SizedBox(height: 12),
+                    _musicScreenButton(),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildMusicScreen() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 360;
+        return Container(
+          decoration: const BoxDecoration(
+            gradient: RadialGradient(
+              center: Alignment(0, -.25),
+              radius: 1.1,
+              colors: [Color(0xFF142632), Color(0xFF080D12), _bg],
+              stops: [0, .58, 1],
             ),
           ),
-          SizedBox(
-            height: 25,
-            child: Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                _navigationPageDot(0, 'MAP'),
-                const SizedBox(width: 12),
-                _navigationPageDot(1, 'DASHBOARD'),
-                const SizedBox(width: 12),
-                Text(
-                  _navigationPage == 0
-                      ? 'SWIPE LEFT FOR DASHBOARD'
-                      : 'SWIPE RIGHT FOR MAP',
-                  style: const TextStyle(
-                    color: _muted,
-                    fontSize: 8,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: .7,
+          child: Column(
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(
+                  18,
+                  compact ? 4 : 12,
+                  18,
+                  compact ? 2 : 8,
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.graphic_eq_rounded,
+                      color: _accent,
+                      size: compact ? 20 : 23,
+                    ),
+                    const SizedBox(width: 9),
+                    const Text(
+                      'RIDE AUDIO',
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: 2.2,
+                      ),
+                    ),
+                    const Spacer(),
+                    _screenSwitchButton(showMap: false, compact: true),
+                    const SizedBox(width: 8),
+                    _screenSwitchButton(showMap: true, compact: true),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: EdgeInsets.symmetric(
+                  horizontal: 18,
+                  vertical: compact ? 2 : 4,
+                ),
+                child: Row(
+                  children: [
+                    _musicTabButton('LOCAL LIBRARY', 0),
+                    const SizedBox(width: 8),
+                    _musicTabButton('PHONE MEDIA', 1),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: _musicTab == 0
+                    ? _buildLocalLibrary()
+                    : _buildExternalMedia(),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _musicTabButton(String label, int index) {
+    final selected = _musicTab == index;
+    return Expanded(
+      child: InkWell(
+        onTap: () => setState(() => _musicTab = index),
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 11),
+          decoration: BoxDecoration(
+            color: selected
+                ? _accent.withValues(alpha: .13)
+                : Colors.white.withValues(alpha: .035),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: selected
+                  ? _accent.withValues(alpha: .6)
+                  : const Color(0xFF293B49),
+            ),
+          ),
+          child: Center(
+            child: Text(
+              label,
+              style: TextStyle(
+                color: selected ? _accent : _muted,
+                fontSize: 10,
+                fontWeight: FontWeight.w900,
+                letterSpacing: 1,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLocalLibrary() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 220;
+        return Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 2, 18, 4),
+              child: Row(
+                children: [
+                  Expanded(child: _localLibraryTabButton('SONGS', 0)),
+                  const SizedBox(width: 8),
+                  Expanded(child: _localLibraryTabButton('MY PLAYLISTS', 1)),
+                  IconButton(
+                    tooltip: _localLibraryTab == 0
+                        ? 'Refresh local songs'
+                        : 'Create playlist',
+                    onPressed: _localLibraryTab == 0
+                        ? _loadLocalSongs
+                        : _createMusicPlaylist,
+                    icon: Icon(
+                      _localLibraryTab == 0
+                          ? Icons.refresh_rounded
+                          : Icons.add_rounded,
+                      color: _accent,
+                    ),
                   ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: _musicLoading
+                  ? const Center(
+                      child: CircularProgressIndicator(color: _accent),
+                    )
+                  : _musicPermissionDenied
+                  ? _musicEmptyState(
+                      Icons.folder_off_rounded,
+                      'MUSIC ACCESS IS OFF',
+                      'Allow audio access to show songs stored on this phone.',
+                      action: 'TRY AGAIN',
+                      onAction: _loadLocalSongs,
+                    )
+                  : _localLibraryTab == 0 && _songs.isEmpty
+                  ? _musicEmptyState(
+                      Icons.library_music_outlined,
+                      'NO LOCAL SONGS FOUND',
+                      'Add audio files to your phone, then refresh the library.',
+                      action: 'REFRESH LIBRARY',
+                      onAction: _loadLocalSongs,
+                    )
+                  : _localLibraryTab == 0
+                  ? _buildLocalSongList(compact: compact)
+                  : _buildPlaylistLibrary(compact: compact),
+            ),
+            _buildLocalNowPlaying(compact: compact),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _localLibraryTabButton(String label, int index) {
+    final selected = _localLibraryTab == index;
+    return InkWell(
+      onTap: () => setState(() {
+        _localLibraryTab = index;
+        _selectedPlaylistId = null;
+      }),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 9),
+        decoration: BoxDecoration(
+          color: selected
+              ? _accent.withValues(alpha: .1)
+              : Colors.white.withValues(alpha: .025),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: selected ? _accent.withValues(alpha: .5) : _panel2,
+          ),
+        ),
+        child: Center(
+          child: Text(
+            label,
+            style: TextStyle(
+              color: selected ? _accent : _muted,
+              fontSize: 9,
+              fontWeight: FontWeight.w900,
+              letterSpacing: .8,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLocalSongList({required bool compact}) {
+    return ListView.builder(
+      padding: EdgeInsets.fromLTRB(18, compact ? 2 : 8, 18, 4),
+      itemCount: _songs.length,
+      itemBuilder: (context, index) {
+        final song = _songs[index];
+        return StreamBuilder<SequenceState?>(
+          stream: _audioPlayer.sequenceStateStream,
+          builder: (context, snapshot) {
+            final tag = snapshot.data?.currentSource?.tag;
+            final active = tag is MediaItem && tag.id == song.id;
+            return ListTile(
+              dense: compact,
+              visualDensity: compact
+                  ? VisualDensity.compact
+                  : VisualDensity.standard,
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 8,
+                vertical: 1,
+              ),
+              leading: Container(
+                width: compact ? 34 : 42,
+                height: compact ? 34 : 42,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF183342),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(
+                  active ? Icons.equalizer_rounded : Icons.music_note_rounded,
+                  color: active ? _accent : _muted,
+                  size: compact ? 19 : 24,
+                ),
+              ),
+              title: Text(
+                song.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: active ? _accent : Colors.white,
+                  fontWeight: FontWeight.w700,
+                  fontSize: 13,
+                ),
+              ),
+              subtitle: Text(
+                '${song.artist}  ·  ${song.album}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: _muted, fontSize: 10),
+              ),
+              trailing: Text(
+                _musicTime(Duration(milliseconds: song.duration)),
+                style: const TextStyle(color: _muted, fontSize: 10),
+              ),
+              onTap: () => _playLocalSong(index),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildPlaylistLibrary({required bool compact}) {
+    LocalMusicPlaylist? foundPlaylist;
+    for (final playlist in _musicPlaylists) {
+      if (playlist.id == _selectedPlaylistId) {
+        foundPlaylist = playlist;
+        break;
+      }
+    }
+    final selectedPlaylist = foundPlaylist;
+    if (selectedPlaylist != null) {
+      final songs = _songsInPlaylist(selectedPlaylist);
+      return Column(
+        children: [
+          ListTile(
+            dense: compact,
+            leading: IconButton(
+              tooltip: 'Back to playlists',
+              onPressed: () => setState(() => _selectedPlaylistId = null),
+              icon: const Icon(Icons.arrow_back_rounded, color: _muted),
+            ),
+            title: Text(
+              selectedPlaylist.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w800),
+            ),
+            subtitle: Text('${songs.length} songs'),
+            trailing: IconButton(
+              tooltip: 'Play playlist',
+              onPressed: songs.isEmpty
+                  ? null
+                  : () => _playPlaylistSong(selectedPlaylist, 0),
+              icon: const Icon(Icons.play_circle_fill_rounded, color: _accent),
+            ),
+          ),
+          Expanded(
+            child: songs.isEmpty
+                ? const Center(
+                    child: Text(
+                      'These songs are no longer available on this phone.',
+                      style: TextStyle(color: _muted),
+                      textAlign: TextAlign.center,
+                    ),
+                  )
+                : ListView.builder(
+                    itemCount: songs.length,
+                    itemBuilder: (context, index) {
+                      final song = songs[index];
+                      return StreamBuilder<SequenceState?>(
+                        stream: _audioPlayer.sequenceStateStream,
+                        builder: (context, snapshot) {
+                          final tag = snapshot.data?.currentSource?.tag;
+                          final active = tag is MediaItem && tag.id == song.id;
+                          return ListTile(
+                            dense: compact,
+                            leading: Icon(
+                              active
+                                  ? Icons.equalizer_rounded
+                                  : Icons.music_note_rounded,
+                              color: active ? _accent : _muted,
+                            ),
+                            title: Text(song.title, maxLines: 1),
+                            subtitle: Text(
+                              song.artist,
+                              maxLines: 1,
+                              style: const TextStyle(color: _muted),
+                            ),
+                            trailing: Text(
+                              _musicTime(Duration(milliseconds: song.duration)),
+                              style: const TextStyle(color: _muted),
+                            ),
+                            onTap: () =>
+                                _playPlaylistSong(selectedPlaylist, index),
+                          );
+                        },
+                      );
+                    },
+                  ),
+          ),
+        ],
+      );
+    }
+
+    if (_musicPlaylists.isEmpty) {
+      return _musicEmptyState(
+        Icons.queue_music_rounded,
+        'NO PLAYLISTS YET',
+        'Create a playlist from songs in your local library.',
+        action: 'CREATE PLAYLIST',
+        onAction: _createMusicPlaylist,
+      );
+    }
+
+    return ListView.builder(
+      padding: EdgeInsets.fromLTRB(18, compact ? 2 : 8, 18, 4),
+      itemCount: _musicPlaylists.length,
+      itemBuilder: (context, index) {
+        final playlist = _musicPlaylists[index];
+        final songCount = _songsInPlaylist(playlist).length;
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: ListTile(
+            tileColor: const Color(0xFF111A23),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(14),
+            ),
+            dense: compact,
+            leading: const Icon(Icons.album_rounded, color: _accent),
+            title: Text(
+              playlist.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text('$songCount songs'),
+            onTap: () => setState(() => _selectedPlaylistId = playlist.id),
+            trailing: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: 'Play playlist',
+                  onPressed: songCount == 0
+                      ? null
+                      : () => _playPlaylistSong(playlist, 0),
+                  icon: const Icon(
+                    Icons.play_circle_fill_rounded,
+                    color: _accent,
+                  ),
+                ),
+                PopupMenuButton<String>(
+                  tooltip: 'Playlist options',
+                  onSelected: (action) {
+                    if (action == 'delete') {
+                      _deleteMusicPlaylist(playlist);
+                    }
+                  },
+                  itemBuilder: (context) => const [
+                    PopupMenuItem(
+                      value: 'delete',
+                      child: Text('Delete playlist'),
+                    ),
+                  ],
                 ),
               ],
             ),
           ),
+        );
+      },
+    );
+  }
+
+  Widget _buildLocalNowPlaying({required bool compact}) {
+    return Container(
+      margin: EdgeInsets.fromLTRB(12, 3, 12, compact ? 6 : 12),
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 8 : 14,
+        vertical: compact ? 4 : 10,
+      ),
+      decoration: BoxDecoration(
+        color: const Color(0xE9111D27),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFF2B4352)),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: compact ? 30 : 40,
+                height: compact ? 30 : 40,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF183342),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  Icons.album_rounded,
+                  color: _accent,
+                  size: compact ? 19 : 23,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: StreamBuilder<SequenceState?>(
+                  stream: _audioPlayer.sequenceStateStream,
+                  builder: (context, snapshot) {
+                    final tag = snapshot.data?.currentSource?.tag;
+                    final title = tag is MediaItem
+                        ? tag.title
+                        : 'Choose a song';
+                    final artist = tag is MediaItem
+                        ? (tag.artist ?? '')
+                        : 'Your local music library';
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: compact ? 11 : 12,
+                            fontWeight: FontWeight.w800,
+                          ),
+                        ),
+                        Text(
+                          artist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(color: _muted, fontSize: 10),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                constraints: BoxConstraints.tightFor(
+                  width: compact ? 34 : 40,
+                  height: compact ? 34 : 40,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: () => _audioPlayer.seekToPrevious(),
+                icon: Icon(
+                  Icons.skip_previous_rounded,
+                  size: compact ? 20 : 24,
+                ),
+                color: Colors.white,
+              ),
+              StreamBuilder<PlayerState>(
+                stream: _audioPlayer.playerStateStream,
+                builder: (context, snapshot) {
+                  final playing = snapshot.data?.playing ?? false;
+                  return IconButton(
+                    visualDensity: VisualDensity.compact,
+                    constraints: BoxConstraints.tightFor(
+                      width: compact ? 38 : 44,
+                      height: compact ? 38 : 44,
+                    ),
+                    padding: EdgeInsets.zero,
+                    onPressed: _toggleLocalPlayback,
+                    icon: Icon(
+                      playing
+                          ? Icons.pause_circle_filled_rounded
+                          : Icons.play_circle_fill_rounded,
+                      size: compact ? 31 : 38,
+                    ),
+                    color: _accent,
+                  );
+                },
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                constraints: BoxConstraints.tightFor(
+                  width: compact ? 34 : 40,
+                  height: compact ? 34 : 40,
+                ),
+                padding: EdgeInsets.zero,
+                onPressed: () => _audioPlayer.seekToNext(),
+                icon: Icon(Icons.skip_next_rounded, size: compact ? 20 : 24),
+                color: Colors.white,
+              ),
+              StreamBuilder<LoopMode>(
+                stream: _audioPlayer.loopModeStream,
+                initialData: _audioPlayer.loopMode,
+                builder: (context, snapshot) {
+                  final mode = snapshot.data ?? LoopMode.off;
+                  return IconButton(
+                    tooltip: switch (mode) {
+                      LoopMode.off => 'Repeat off',
+                      LoopMode.all => 'Repeat playlist',
+                      LoopMode.one => 'Repeat current song',
+                    },
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 34,
+                      height: 34,
+                    ),
+                    padding: EdgeInsets.zero,
+                    onPressed: _cycleRepeatMode,
+                    icon: Icon(
+                      mode == LoopMode.one
+                          ? Icons.repeat_one_rounded
+                          : Icons.repeat_rounded,
+                      size: 18,
+                    ),
+                    color: mode == LoopMode.off ? _muted : _accent,
+                  );
+                },
+              ),
+              StreamBuilder<bool>(
+                stream: _audioPlayer.shuffleModeEnabledStream,
+                initialData: _audioPlayer.shuffleModeEnabled,
+                builder: (context, snapshot) {
+                  final enabled = snapshot.data ?? false;
+                  return IconButton(
+                    tooltip: enabled ? 'Shuffle on' : 'Shuffle off',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 34,
+                      height: 34,
+                    ),
+                    padding: EdgeInsets.zero,
+                    onPressed: _toggleShuffle,
+                    icon: const Icon(Icons.shuffle_rounded, size: 18),
+                    color: enabled ? _accent : _muted,
+                  );
+                },
+              ),
+            ],
+          ),
+          if (!compact)
+            StreamBuilder<Duration?>(
+              stream: _audioPlayer.durationStream,
+              builder: (context, durationSnapshot) {
+                final duration = durationSnapshot.data ?? Duration.zero;
+                return StreamBuilder<Duration>(
+                  stream: _audioPlayer.positionStream,
+                  builder: (context, positionSnapshot) {
+                    final position = positionSnapshot.data ?? Duration.zero;
+                    final maxMs = duration.inMilliseconds;
+                    final value = maxMs <= 0
+                        ? 0.0
+                        : position.inMilliseconds.clamp(0, maxMs).toDouble();
+                    return Row(
+                      children: [
+                        Text(
+                          _musicTime(position),
+                          style: const TextStyle(color: _muted, fontSize: 9),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: value,
+                            max: maxMs <= 0 ? 1 : maxMs.toDouble(),
+                            onChanged: maxMs <= 0
+                                ? null
+                                : (next) => _audioPlayer.seek(
+                                    Duration(milliseconds: next.round()),
+                                  ),
+                            activeColor: _accent,
+                            inactiveColor: const Color(0xFF344957),
+                          ),
+                        ),
+                        Text(
+                          _musicTime(duration),
+                          style: const TextStyle(color: _muted, fontSize: 9),
+                        ),
+                      ],
+                    );
+                  },
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildExternalMedia() {
+    final media = _externalMedia;
+    final position = _externalPosition;
+    final title = media?.title?.toString() ?? 'Nothing is playing';
+    final artist =
+        media?.artist?.toString() ??
+        'Start playback in YouTube Music, Spotify or another media app';
+    final isPlaying = media?.state?.isPlaying == true;
+    final progress = ((position?.progress as num?)?.toDouble() ?? 0.0)
+        .clamp(0.0, 1.0)
+        .toDouble();
+    final duration = position?.duration as Duration?;
+
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 330;
+        final artSize = compact ? 72.0 : 116.0;
+        final gap = compact ? 5.0 : 16.0;
+        return SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(
+            18,
+            compact ? 4 : 12,
+            18,
+            compact ? 6 : 18,
+          ),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: math.max(
+                0.0,
+                constraints.maxHeight - (compact ? 10 : 30),
+              ),
+            ),
+            child: !_externalMediaPermission
+                ? _musicEmptyState(
+                    Icons.headphones_rounded,
+                    'CONNECT PHONE MEDIA',
+                    'Allow notification access so RIDE TFT can read and control supported media sessions from other apps.',
+                    action: _externalMediaLoading
+                        ? 'OPENING SETTINGS…'
+                        : 'GRANT MEDIA ACCESS',
+                    onAction: _externalMediaLoading
+                        ? null
+                        : _requestExternalMediaPermission,
+                  )
+                : Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: artSize,
+                        height: artSize,
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF183342),
+                          borderRadius: BorderRadius.circular(22),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: media?.albumArt != null
+                            ? Image.memory(media.albumArt, fit: BoxFit.cover)
+                            : Icon(
+                                Icons.graphic_eq_rounded,
+                                color: _accent,
+                                size: compact ? 36 : 54,
+                              ),
+                      ),
+                      SizedBox(height: gap),
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: compact ? 15 : 19,
+                          fontWeight: FontWeight.w900,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        artist,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: _muted, fontSize: 11),
+                      ),
+                      SizedBox(height: compact ? 2 : 8),
+                      Row(
+                        children: [
+                          Text(
+                            _musicTime(position?.position as Duration?),
+                            style: const TextStyle(color: _muted, fontSize: 10),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: progress,
+                              onChanged: duration == null
+                                  ? null
+                                  : (v) {
+                                      _externalMediaService.seekTo(
+                                        Duration(
+                                          milliseconds:
+                                              (duration.inMilliseconds * v)
+                                                  .round(),
+                                        ),
+                                      );
+                                    },
+                              activeColor: _accent,
+                              inactiveColor: const Color(0xFF344957),
+                            ),
+                          ),
+                          Text(
+                            _musicTime(duration),
+                            style: const TextStyle(color: _muted, fontSize: 10),
+                          ),
+                        ],
+                      ),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          IconButton(
+                            iconSize: 30,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () =>
+                                _externalMediaService.skipToPrevious(),
+                            icon: const Icon(Icons.skip_previous_rounded),
+                            color: Colors.white,
+                          ),
+                          IconButton(
+                            iconSize: compact ? 42 : 54,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => _externalMediaService.playPause(),
+                            icon: Icon(
+                              isPlaying
+                                  ? Icons.pause_circle_filled_rounded
+                                  : Icons.play_circle_fill_rounded,
+                            ),
+                            color: _accent,
+                          ),
+                          IconButton(
+                            iconSize: 30,
+                            visualDensity: VisualDensity.compact,
+                            onPressed: () => _externalMediaService.skipToNext(),
+                            icon: const Icon(Icons.skip_next_rounded),
+                            color: Colors.white,
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Controls the active Android media session. Some apps may expose limited metadata or controls.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: _muted, fontSize: 9),
+                      ),
+                    ],
+                  ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _musicEmptyState(
+    IconData icon,
+    String title,
+    String message, {
+    String? action,
+    Future<void> Function()? onAction,
+  }) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final compact = constraints.maxHeight < 180;
+
+        return SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              minHeight: constraints.maxHeight.isFinite
+                  ? constraints.maxHeight
+                  : 0,
+            ),
+            child: Center(
+              child: Padding(
+                padding: EdgeInsets.all(compact ? 6 : 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(icon, color: _accent, size: compact ? 22 : 42),
+                    SizedBox(height: compact ? 4 : 14),
+                    Text(
+                      title,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: Colors.white,
+                        fontSize: compact ? 9 : 13,
+                        fontWeight: FontWeight.w900,
+                        letterSpacing: compact ? .6 : 1.2,
+                      ),
+                    ),
+                    SizedBox(height: compact ? 3 : 8),
+                    Text(
+                      message,
+                      textAlign: TextAlign.center,
+                      style: TextStyle(
+                        color: _muted,
+                        fontSize: compact ? 8 : 11,
+                      ),
+                    ),
+                    if (action != null) ...[
+                      SizedBox(height: compact ? 4 : 16),
+                      OutlinedButton(
+                        style: compact
+                            ? OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                  vertical: 4,
+                                ),
+                                minimumSize: const Size(0, 28),
+                              )
+                            : null,
+                        onPressed: onAction,
+                        child: Text(
+                          action,
+                          style: TextStyle(fontSize: compact ? 9 : 14),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildFullMapScreen() {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            if (_googleMapsAndroidKey.isNotEmpty)
+              Listener(
+                onPointerDown: (event) {
+                  _mapPointerIds.add(event.pointer);
+                  if (_mapPointerIds.length >= 2) {
+                    _manualMapGestureInProgress = true;
+                    _captureNextMapIdleZoom = true;
+                  }
+                },
+                onPointerMove: (event) {
+                  if (_mapPointerIds.length >= 2) {
+                    _manualMapGestureInProgress = true;
+                  }
+                },
+                onPointerUp: (event) {
+                  _mapPointerIds.remove(event.pointer);
+                  if (_mapPointerIds.length < 2) {
+                    _manualMapGestureInProgress = false;
+                  }
+                },
+                onPointerCancel: (event) {
+                  _mapPointerIds.remove(event.pointer);
+                  if (_mapPointerIds.length < 2) {
+                    _manualMapGestureInProgress = false;
+                  }
+                },
+                child: GoogleMap(
+                  initialCameraPosition: CameraPosition(
+                    target: _position == null
+                        ? _demoCenter
+                        : LatLng(_position!.latitude, _position!.longitude),
+                    zoom: _position == null ? 15.0 : 17.0,
+                    tilt: _is3d ? 55 : 0,
+                    bearing: _effectiveHeading ?? 0,
+                  ),
+                  onMapCreated: _onMapCreated,
+                  onTap: _handleMapTap,
+                  onLongPress: _handleMapLongPress,
+                  mapType: _mapLayer == 'SATELLITE'
+                      ? MapType.satellite
+                      : _mapLayer == 'TERRAIN'
+                      ? MapType.terrain
+                      : _mapLayer == 'HYBRID'
+                      ? MapType.hybrid
+                      : MapType.normal,
+                  style:
+                      (_mapStyleMode == 'NIGHT' ||
+                          (_mapStyleMode == 'AUTO' && _isNightTime))
+                      ? _googleMapNavigationStyle
+                      : null,
+                  buildingsEnabled: true,
+                  compassEnabled: false,
+                  myLocationEnabled: false,
+                  myLocationButtonEnabled: false,
+                  mapToolbarEnabled: false,
+                  zoomControlsEnabled: false,
+                  trafficEnabled: _trafficEnabled,
+                  rotateGesturesEnabled: true,
+                  tiltGesturesEnabled: true,
+                  zoomGesturesEnabled: true,
+                  scrollGesturesEnabled: true,
+                  gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
+                    Factory<OneSequenceGestureRecognizer>(
+                      () => ScaleGestureRecognizer(),
+                    ),
+                  },
+                  onCameraMove: _onMapCameraMove,
+                  onCameraIdle: _onMapCameraIdle,
+                  markers: _navigationMarkers,
+                  polylines: _mapPolylines,
+                ),
+              )
+            else
+              const _DemoMap(),
+            if (_routePreviewMode)
+              Positioned(
+                left: 18,
+                top: 16,
+                right: 104,
+                child: _routePreviewBanner(),
+              ),
+            if (_navigating && _routeSteps.isNotEmpty)
+              Positioned(
+                left: 18,
+                top: 16,
+                right: 104,
+                child: _navigationBanner(),
+              ),
+            if (_googleMapsAndroidKey.isEmpty)
+              Positioned(
+                left: 18,
+                bottom: 22,
+                child: _mapTag(
+                  icon: Icons.layers_rounded,
+                  title: 'MAP PREVIEW',
+                  subtitle: 'ADD GOOGLE MAPS ANDROID KEY',
+                ),
+              ),
+            if (!_navigating && !_routePreviewMode)
+              Positioned(
+                left: 18,
+                top: 16,
+                right: 104,
+                child: Material(
+                  color: const Color(0xF20C1D2A),
+                  borderRadius: BorderRadius.circular(16),
+                  child: InkWell(
+                    onTap: _routeLoading ? null : _openDestinationSearch,
+                    borderRadius: BorderRadius.circular(16),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 13,
+                      ),
+                      child: Row(
+                        children: [
+                          const Icon(
+                            Icons.search_rounded,
+                            color: _accent,
+                            size: 20,
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: Text(
+                              _routeLoading
+                                  ? 'Finding route…'
+                                  : 'Search places or destinations',
+                              style: const TextStyle(
+                                color: Colors.white70,
+                                fontSize: 13,
+                              ),
+                            ),
+                          ),
+                          const Icon(
+                            Icons.mic_none_rounded,
+                            color: _muted,
+                            size: 18,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            Positioned(
+              right: 16,
+              top: 16,
+              child: Column(
+                children: [
+                  _screenSwitchButton(showMap: false, compact: true),
+                  const SizedBox(height: 8),
+                  _musicScreenButton(compact: true),
+                  const SizedBox(height: 12),
+                  _mapButton(_is3d ? '3D' : '2D', _togglePerspective),
+                  const SizedBox(height: 7),
+                  _mapButton('TOOLS', _openMapTools),
+                  if (_navigating || _routePreviewMode) ...[
+                    const SizedBox(height: 7),
+                    _mapButton('ROUTES', _openRouteOptions),
+                  ],
+                  const SizedBox(height: 7),
+                  _mapButton(_followRide ? 'FOLLOW' : 'FREE', () {
+                    setState(() {
+                      _followRide = !_followRide;
+                      if (_followRide) _manualMapZoom = null;
+                    });
+                    if (_followRide && _position != null) {
+                      _lastCameraUpdateAt = null;
+                      _updateFollowCamera(_position!, force: true);
+                    }
+                  }),
+                ],
+              ),
+            ),
+            Positioned(
+              left: 18,
+              bottom: 18,
+              child: Row(
+                children: [
+                  _navigationMetricPill(
+                    'SPEED',
+                    _speedKmh.toStringAsFixed(0),
+                    'KM/H',
+                  ),
+                  if (_speedLimitKmh != null) ...[
+                    const SizedBox(width: 8),
+                    _speedLimitBadge(),
+                  ],
+                ],
+              ),
+            ),
+            if (_navigating || _routePreviewMode)
+              Positioned(
+                right: 18,
+                bottom: 18,
+                child: _navigationMetricPill(
+                  'REMAINING',
+                  _routeDistanceLabel(),
+                  '${_routeDurationLabel()} · ETA ${_routeArrivalLabel()}',
+                ),
+              ),
+            if (!_navigating && !_routePreviewMode)
+              Positioned(
+                right: 18,
+                bottom: 18,
+                child: FilledButton.icon(
+                  onPressed: _routeLoading ? null : _openDestinationSearch,
+                  icon: const Icon(Icons.route_rounded, size: 18),
+                  label: const Text('PLAN RIDE'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF087F70),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 14,
+                    ),
+                  ),
+                ),
+              ),
+            if (_hudMode && _navigating)
+              Positioned.fill(child: _buildHudOverlay()),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildDashboardStrip(bool compact) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final viewportHeight = constraints.maxHeight;
+        final availableWidth = constraints.maxWidth;
+        final speedWidth = (availableWidth * 0.44)
+            .clamp(compact ? 154.0 : 178.0, compact ? 190.0 : 225.0)
+            .toDouble();
+        final telemetryWidth = (availableWidth * 0.42)
+            .clamp(compact ? 148.0 : 170.0, compact ? 182.0 : 215.0)
+            .toDouble();
+        return Container(
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            gradient: const LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: [Color(0xFF111D28), Color(0xFF0A121A)],
+            ),
+            borderRadius: BorderRadius.circular(17),
+            border: Border.all(color: const Color(0xFF2A3C4B)),
+            boxShadow: const [
+              BoxShadow(
+                color: Color(0x55000000),
+                blurRadius: 14,
+                offset: Offset(0, 5),
+              ),
+            ],
+          ),
+          child: Scrollbar(
+            controller: _dashboardScrollController,
+            thumbVisibility: true,
+            child: SingleChildScrollView(
+              controller: _dashboardScrollController,
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              padding: EdgeInsets.all(compact ? 6 : 8),
+              child: SizedBox(
+                height: math.max(0.0, viewportHeight - (compact ? 12 : 16)),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SizedBox(
+                      width: speedWidth,
+                      child: _buildSpeedPanel(compact),
+                    ),
+                    SizedBox(width: compact ? 7 : 9),
+                    SizedBox(
+                      width: telemetryWidth,
+                      child: _buildTelemetryPanel(compact),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildActiveNavigationLayout(BoxConstraints constraints) {
+    // Keep navigation and the dashboard visible together. The map remains
+    // fixed on the left; only the instrument strip on the right scrolls.
+    final compact = constraints.maxWidth < 760 || constraints.maxHeight < 460;
+    final mapWidth = (constraints.maxWidth * (compact ? 0.52 : 0.54))
+        .clamp(0.0, constraints.maxWidth)
+        .toDouble();
+    return Padding(
+      padding: EdgeInsets.fromLTRB(7, compact ? 5 : 8, 7, compact ? 6 : 9),
+      child: Column(
+        children: [
+          _buildTopBar(compact),
+          SizedBox(height: compact ? 6 : 9),
+          Expanded(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(width: mapWidth, child: _buildMapPanel()),
+                SizedBox(width: compact ? 7 : 9),
+                Expanded(child: _buildDashboardStrip(compact)),
+              ],
+            ),
+          ),
+          SizedBox(height: compact ? 6 : 9),
+          _buildBottomBar(compact),
         ],
       ),
     );
@@ -4257,66 +6736,82 @@ class _CockpitScreenState extends State<CockpitScreen> {
   }
 
   Widget _buildTopBar(bool compact) {
-    return SizedBox(
-      height: 35,
+    return Container(
+      height: compact ? 36 : 40,
+      padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 12),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          colors: [Color(0xFF142432), Color(0xFF0D1721)],
+        ),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: const Color(0xFF263B4B)),
+      ),
       child: Row(
         children: [
-          const Icon(Icons.speed_rounded, color: _accent, size: 21),
+          const Icon(Icons.speed_rounded, color: _accent, size: 20),
           const SizedBox(width: 6),
           const Text(
             'RIDE',
             style: TextStyle(
-              fontSize: 14,
+              fontSize: 13,
               fontWeight: FontWeight.w900,
-              letterSpacing: 2.4,
+              letterSpacing: 2.1,
             ),
           ),
           const Text(
             ' / TFT',
             style: TextStyle(
-              fontSize: 12,
+              fontSize: 11,
               color: _muted,
-              fontWeight: FontWeight.w600,
-              letterSpacing: 1.5,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 1.2,
             ),
           ),
-          const SizedBox(width: 12),
-          _statusPill(
-            _gpsAvailable
-                ? 'GPS LOCK'
-                : (_locationPermissionDenied ? 'GPS PERM' : 'GPS SEARCH'),
-            _gpsAvailable ? const Color(0xFF53D6A4) : const Color(0xFFFFC36E),
-            Icons.my_location_rounded,
+          SizedBox(width: compact ? 8 : 13),
+          Flexible(
+            child: _statusPill(
+              _gpsAvailable
+                  ? 'GPS LOCK'
+                  : (_locationPermissionDenied ? 'GPS PERM' : 'GPS SEARCH'),
+              _gpsAvailable ? const Color(0xFF53D6A4) : const Color(0xFFFFC36E),
+              Icons.my_location_rounded,
+            ),
           ),
           const Spacer(),
-          if (!compact)
+          if (!compact) ...[
             _statusPill(
               'BIKE LINK OFF',
               _muted,
               Icons.bluetooth_disabled_rounded,
             ),
-          if (_weatherText != null)
+            const SizedBox(width: 6),
+          ],
+          if (_weatherText != null) ...[
             _statusPill(
               _weatherText!,
               const Color(0xFFFFC36E),
               Icons.cloud_rounded,
             ),
+            const SizedBox(width: 4),
+          ],
           IconButton(
             tooltip: 'Ride history',
             onPressed: _showRideHistory,
-            icon: const Icon(Icons.history_rounded, size: 18, color: _muted),
+            icon: const Icon(Icons.history_rounded, size: 17, color: _muted),
             visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints.tightFor(width: 32, height: 32),
+            padding: EdgeInsets.zero,
           ),
-          const SizedBox(width: 8),
-          const Icon(Icons.battery_5_bar_rounded, size: 17, color: _muted),
+          SizedBox(width: compact ? 4 : 8),
+          const Icon(Icons.battery_5_bar_rounded, size: 16, color: _muted),
           const SizedBox(width: 4),
           Text(
             _clock,
             style: const TextStyle(
               fontFeatures: [FontFeature.tabularFigures()],
               color: Colors.white,
-              fontWeight: FontWeight.w700,
-              fontSize: 13,
+              fontWeight: FontWeight.w800,
+              fontSize: 12,
             ),
           ),
         ],
@@ -4326,96 +6821,121 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
   Widget _buildSpeedPanel(bool compact) {
     final speedText = _gpsAvailable ? _speedKmh.toStringAsFixed(0) : '--';
-    if (compact) {
-      return Column(
-        children: [
-          Expanded(
-            flex: 6,
-            child: _surface(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-              child: SingleChildScrollView(
-                physics: const ClampingScrollPhysics(),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
+    final average = _rideStartedAt == null || _rideSeconds == 0
+        ? '--'
+        : (_tripMeters / _rideSeconds * 3.6).toStringAsFixed(0);
+    final maximum = _gpsAvailable ? _maxSpeedKmh.toStringAsFixed(0) : '--';
+
+    return Column(
+      children: [
+        Expanded(
+          flex: 7,
+          child: _surface(
+            padding: EdgeInsets.all(compact ? 8 : 11),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
                   children: [
                     _eyebrow('LIVE SPEED'),
-                    Center(
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Text(
-                          speedText,
-                          style: const TextStyle(
-                            fontSize: 46,
-                            height: .9,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: -2,
-                            color: Colors.white,
-                            fontFeatures: [FontFeature.tabularFigures()],
-                          ),
-                        ),
+                    const Spacer(),
+                    Container(
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: _gpsAvailable ? const Color(0xFF53D6A4) : _muted,
+                        shape: BoxShape.circle,
                       ),
-                    ),
-                    const Center(
-                      child: Text(
-                        'KM / H',
-                        style: TextStyle(
-                          color: _muted,
-                          fontSize: 9,
-                          letterSpacing: 2,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    _speedArc(),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        _miniStat(
-                          'AVG',
-                          _rideStartedAt == null || _rideSeconds == 0
-                              ? '--'
-                              : (_tripMeters / _rideSeconds * 3.6)
-                                    .toStringAsFixed(0),
-                        ),
-                        _miniStat(
-                          'MAX',
-                          _gpsAvailable
-                              ? _maxSpeedKmh.toStringAsFixed(0)
-                              : '--',
-                        ),
-                      ],
                     ),
                   ],
                 ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 5),
-          Expanded(
-            flex: 3,
-            child: _surface(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              child: SingleChildScrollView(
-                physics: const ClampingScrollPhysics(),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _eyebrow('TRIP DISTANCE'),
-                    FittedBox(
+                Expanded(
+                  child: Center(
+                    child: FittedBox(
                       fit: BoxFit.scaleDown,
                       child: Text(
-                        '${(_tripMeters / 1000).toStringAsFixed(1)} km',
-                        style: const TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800,
+                        speedText,
+                        style: TextStyle(
+                          fontSize: compact ? 52 : 68,
+                          height: .9,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: compact ? -2.5 : -3.5,
                           color: Colors.white,
-                          fontFeatures: [FontFeature.tabularFigures()],
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
                     ),
+                  ),
+                ),
+                Text(
+                  'KM / H',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    color: _muted,
+                    fontSize: compact ? 8 : 10,
+                    letterSpacing: 2.2,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                SizedBox(height: compact ? 6 : 9),
+                _speedArc(),
+                SizedBox(height: compact ? 7 : 10),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    _miniStat('AVG', average),
+                    _miniStat('MAX', maximum),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+        SizedBox(height: compact ? 6 : 8),
+        Expanded(
+          flex: 3,
+          child: _surface(
+            padding: EdgeInsets.symmetric(
+              horizontal: compact ? 9 : 12,
+              vertical: compact ? 6 : 8,
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _eyebrow('TRIP DISTANCE'),
+                      FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          '${(_tripMeters / 1000).toStringAsFixed(1)} km',
+                          style: TextStyle(
+                            fontSize: compact ? 21 : 25,
+                            fontWeight: FontWeight.w900,
+                            color: Colors.white,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Container(
+                  width: 1,
+                  height: compact ? 32 : 38,
+                  color: const Color(0xFF344957),
+                  margin: const EdgeInsets.symmetric(horizontal: 7),
+                ),
+                Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _eyebrow('TIME'),
                     Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
                         const Icon(
                           Icons.timer_outlined,
@@ -4423,137 +6943,20 @@ class _CockpitScreenState extends State<CockpitScreen> {
                           color: _accent,
                         ),
                         const SizedBox(width: 4),
-                        Flexible(
-                          child: Text(
-                            _duration,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(color: _muted, fontSize: 10),
+                        Text(
+                          _duration,
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: compact ? 11 : 13,
+                            fontWeight: FontWeight.w800,
+                            fontFeatures: const [FontFeature.tabularFigures()],
                           ),
                         ),
                       ],
                     ),
                   ],
                 ),
-              ),
-            ),
-          ),
-        ],
-      );
-    }
-    return Column(
-      children: [
-        Expanded(
-          flex: 6,
-          child: _surface(
-            padding: const EdgeInsets.all(10),
-            child: SingleChildScrollView(
-              physics: const ClampingScrollPhysics(),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _eyebrow('LIVE SPEED'),
-                  Center(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        FittedBox(
-                          fit: BoxFit.scaleDown,
-                          child: Text(
-                            speedText,
-                            style: const TextStyle(
-                              fontSize: 64,
-                              height: .95,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -3,
-                              color: Colors.white,
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 3),
-                        const Text(
-                          'KM / H',
-                          style: TextStyle(
-                            color: _muted,
-                            fontSize: 10,
-                            letterSpacing: 2.2,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  _speedArc(),
-                  const SizedBox(height: 5),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      _miniStat(
-                        'AVG',
-                        _rideStartedAt == null || _rideSeconds == 0
-                            ? '--'
-                            : (_tripMeters / _rideSeconds * 3.6)
-                                  .toStringAsFixed(0),
-                      ),
-                      _miniStat(
-                        'MAX',
-                        _gpsAvailable ? _maxSpeedKmh.toStringAsFixed(0) : '--',
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-        const SizedBox(height: 8),
-        Expanded(
-          flex: 3,
-          child: _surface(
-            padding: const EdgeInsets.all(8),
-            child: SingleChildScrollView(
-              physics: const ClampingScrollPhysics(),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _eyebrow('TRIP DISTANCE'),
-                  FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      '${(_tripMeters / 1000).toStringAsFixed(1)} km',
-                      style: const TextStyle(
-                        fontSize: 25,
-                        fontWeight: FontWeight.w800,
-                        color: Colors.white,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                  Row(
-                    children: [
-                      const Icon(
-                        Icons.timer_outlined,
-                        size: 13,
-                        color: _accent,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        _duration,
-                        style: const TextStyle(
-                          color: _muted,
-                          fontSize: 12,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
+              ],
             ),
           ),
         ),
@@ -4676,15 +7079,21 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
   Widget _mapZoomButton(IconData icon, VoidCallback onTap) {
     return Material(
-      color: const Color(0xE6101922),
-      borderRadius: BorderRadius.circular(9),
+      color: const Color(0xE8101C27),
+      elevation: 2,
+      shadowColor: Colors.black54,
+      borderRadius: BorderRadius.circular(10),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(9),
-        child: SizedBox(
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
           width: 38,
           height: 36,
-          child: Icon(icon, color: Colors.white, size: 21),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: const Color(0x664F7187)),
+          ),
+          child: Icon(icon, color: Colors.white, size: 20),
         ),
       ),
     );
@@ -4727,7 +7136,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                   target: _position == null
                       ? _demoCenter
                       : LatLng(_position!.latitude, _position!.longitude),
-                  zoom: _position == null ? 15.5 : 17.8,
+                  zoom: _position == null ? 15.0 : 17.0,
                   tilt: _is3d ? 55 : 0,
                   bearing: _effectiveHeading ?? 0,
                 ),
@@ -4856,32 +7265,48 @@ class _CockpitScreenState extends State<CockpitScreen> {
               right: 10,
               bottom: 10,
               child: Material(
-                color: const Color(0xE6101922),
-                borderRadius: BorderRadius.circular(11),
+                color: const Color(0xF20C1D2A),
+                elevation: 4,
+                shadowColor: Colors.black54,
+                borderRadius: BorderRadius.circular(12),
                 child: InkWell(
                   onTap: _routeLoading ? null : _openDestinationSearch,
-                  borderRadius: BorderRadius.circular(11),
-                  child: Padding(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 15,
-                      vertical: 13,
+                      horizontal: 14,
+                      vertical: 11,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: _accent.withValues(alpha: .55)),
+                      gradient: const LinearGradient(
+                        colors: [Color(0xFF173D51), Color(0xFF102330)],
+                      ),
                     ),
                     child: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
                         const Icon(
                           Icons.route_rounded,
                           color: _accent,
-                          size: 16,
+                          size: 17,
                         ),
-                        const SizedBox(width: 7),
+                        const SizedBox(width: 8),
                         Text(
-                          _routeLoading ? 'CALCULATING…' : 'PLAN ROUTE',
+                          _routeLoading ? 'CALCULATING…' : 'PLAN A RIDE',
                           style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1,
+                            fontSize: 9,
+                            fontWeight: FontWeight.w900,
+                            letterSpacing: .9,
                           ),
+                        ),
+                        const SizedBox(width: 5),
+                        const Icon(
+                          Icons.arrow_forward_rounded,
+                          color: _accent,
+                          size: 14,
                         ),
                       ],
                     ),
@@ -4898,18 +7323,35 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
   Widget _routePreviewBanner() {
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+      constraints: const BoxConstraints(minHeight: 58, maxHeight: 68),
+      padding: const EdgeInsets.fromLTRB(10, 7, 5, 7),
       decoration: BoxDecoration(
         color: const Color(0xF20B1720),
         borderRadius: BorderRadius.circular(13),
-        border: Border.all(color: _accent.withValues(alpha: .6)),
+        border: Border.all(color: _accent.withValues(alpha: .65)),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x66000000),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
       ),
       child: Row(
         children: [
-          const Icon(Icons.route_rounded, color: _accent, size: 23),
-          const SizedBox(width: 9),
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: _accent.withValues(alpha: .14),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: const Icon(Icons.route_rounded, color: _accent, size: 19),
+          ),
+          const SizedBox(width: 8),
           Expanded(
             child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -4920,36 +7362,45 @@ class _CockpitScreenState extends State<CockpitScreen> {
                   style: const TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w900,
-                    fontSize: 12,
+                    fontSize: 11,
                   ),
                 ),
                 Text(
-                  '${_routeDistanceLabel()} · ${_routeDurationLabel()} · ${_routeOptions.length} route option(s)',
+                  '${_routeDistanceLabel()} · ${_routeDurationLabel()} · ${_routeOptions.length} options',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
                     color: _muted,
-                    fontSize: 9,
+                    fontSize: 8,
                     fontWeight: FontWeight.w700,
                   ),
                 ),
               ],
             ),
           ),
+          const SizedBox(width: 6),
           FilledButton(
             onPressed: _startNavigationFromPreview,
             style: FilledButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-              backgroundColor: const Color(0xFF1267D6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              minimumSize: const Size(0, 34),
+              backgroundColor: const Color(0xFF087F70),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(9),
+              ),
             ),
             child: const Text(
               'START',
-              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 10),
+              style: TextStyle(fontWeight: FontWeight.w900, fontSize: 9),
             ),
           ),
           IconButton(
             onPressed: _stopNavigation,
-            icon: const Icon(Icons.close_rounded, color: _muted, size: 18),
+            icon: const Icon(Icons.close_rounded, color: _muted, size: 17),
             tooltip: 'Cancel route preview',
             visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints.tightFor(width: 28, height: 30),
+            padding: EdgeInsets.zero,
           ),
         ],
       ),
@@ -5065,189 +7516,111 @@ class _CockpitScreenState extends State<CockpitScreen> {
     final headingText = heading == null || !heading.isFinite
         ? '--°'
         : '${heading.round()}°';
-    if (compact) {
-      return Column(
-        children: [
-          Expanded(
-            flex: 4,
-            child: _surface(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: _eyebrow('COMPASS'),
-                  ),
-                  Transform.rotate(
-                    angle: ((heading ?? 0) * math.pi / 180),
-                    child: const Icon(
-                      Icons.navigation_rounded,
-                      color: _accent,
-                      size: 20,
-                    ),
-                  ),
-                  Text(
-                    headingText,
-                    style: const TextStyle(
-                      fontSize: 13,
-                      fontWeight: FontWeight.w800,
-                      fontFeatures: [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                  Text(
-                    _cardinal(heading),
-                    style: const TextStyle(
-                      fontSize: 9,
-                      letterSpacing: 1.2,
-                      color: _muted,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 5),
-          Expanded(
-            flex: 5,
-            child: _surface(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-              child: SingleChildScrollView(
-                physics: const ClampingScrollPhysics(),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    _eyebrow('BIKE TELEMETRY'),
-                    _telemetryLine('RPM', '—'),
-                    _telemetryLine('GEAR', '—'),
-                    _telemetryLine('FUEL', '${_fuelLevelPercent.round()}%'),
-                    _telemetryLine('RANGE', '${_estimatedRangeKm.round()} km'),
-                    const Divider(height: 1, color: Color(0xFF263440)),
-                    const Row(
-                      children: [
-                        Icon(
-                          Icons.bluetooth_disabled_rounded,
-                          size: 12,
-                          color: _muted,
-                        ),
-                        SizedBox(width: 4),
-                        Expanded(
-                          child: Text(
-                            'NOT CONNECTED',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 8,
-                              color: _muted,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: .4,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ],
-      );
-    }
     return Column(
       children: [
         Expanded(
           flex: 4,
           child: _surface(
-            padding: const EdgeInsets.all(8),
-            child: SingleChildScrollView(
-              physics: const ClampingScrollPhysics(),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  _eyebrow('COMPASS'),
-                  Center(
+            padding: EdgeInsets.all(compact ? 8 : 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _eyebrow('COMPASS'),
+                Expanded(
+                  child: Center(
                     child: Transform.rotate(
                       angle: ((heading ?? 0) * math.pi / 180),
-                      child: const Icon(
+                      child: Icon(
                         Icons.navigation_rounded,
                         color: _accent,
-                        size: 32,
+                        size: compact ? 27 : 35,
+                        shadows: const [
+                          Shadow(color: Color(0x8870D7FF), blurRadius: 12),
+                        ],
                       ),
                     ),
                   ),
-                  Center(
-                    child: Text(
-                      headingText,
-                      style: const TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w800,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
+                ),
+                Text(
+                  headingText,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: compact ? 15 : 18,
+                    fontWeight: FontWeight.w900,
+                    color: Colors.white,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
-                  Center(
-                    child: Text(
-                      _cardinal(heading),
-                      style: const TextStyle(
-                        fontSize: 10,
-                        letterSpacing: 1.5,
-                        color: _muted,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
+                ),
+                Text(
+                  _cardinal(heading),
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: compact ? 8 : 9,
+                    letterSpacing: 1.4,
+                    color: _muted,
+                    fontWeight: FontWeight.w800,
                   ),
-                ],
-              ),
+                ),
+              ],
             ),
           ),
         ),
-        const SizedBox(height: 8),
+        SizedBox(height: compact ? 6 : 8),
         Expanded(
           flex: 5,
           child: _surface(
-            padding: const EdgeInsets.all(8),
-            child: SingleChildScrollView(
-              physics: const ClampingScrollPhysics(),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  _eyebrow('BIKE TELEMETRY'),
-                  _telemetryLine('RPM', '—'),
-                  _telemetryLine('GEAR', '—'),
-                  _telemetryLine('FUEL', '${_fuelLevelPercent.round()}%'),
-                  _telemetryLine('RANGE', '${_estimatedRangeKm.round()} km'),
-                  Container(height: 1, color: const Color(0xFF263440)),
-                  const Row(
+            padding: EdgeInsets.all(compact ? 8 : 10),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  children: [
+                    _eyebrow('BIKE TELEMETRY'),
+                    const Spacer(),
+                    const Icon(Icons.sensors_rounded, color: _accent, size: 13),
+                  ],
+                ),
+                SizedBox(height: compact ? 3 : 6),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                     children: [
-                      Icon(
-                        Icons.bluetooth_disabled_rounded,
-                        size: 13,
-                        color: _muted,
-                      ),
-                      SizedBox(width: 5),
-                      Expanded(
-                        child: Text(
-                          'NOT CONNECTED',
-                          style: TextStyle(
-                            fontSize: 8,
-                            color: _muted,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: .6,
-                          ),
-                          overflow: TextOverflow.ellipsis,
-                        ),
+                      _telemetryLine('RPM', '—'),
+                      _telemetryLine('GEAR', '—'),
+                      _telemetryLine('FUEL', '${_fuelLevelPercent.round()}%'),
+                      _telemetryLine(
+                        'RANGE',
+                        '${_estimatedRangeKm.round()} km',
                       ),
                     ],
                   ),
-                ],
-              ),
+                ),
+                Container(height: 1, color: const Color(0xFF263440)),
+                SizedBox(height: compact ? 4 : 6),
+                const Row(
+                  children: [
+                    Icon(
+                      Icons.bluetooth_disabled_rounded,
+                      size: 12,
+                      color: _muted,
+                    ),
+                    SizedBox(width: 5),
+                    Expanded(
+                      child: Text(
+                        'NOT CONNECTED',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 8,
+                          color: _muted,
+                          fontWeight: FontWeight.w800,
+                          letterSpacing: .5,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
             ),
           ),
         ),
@@ -5256,149 +7629,89 @@ class _CockpitScreenState extends State<CockpitScreen> {
   }
 
   Widget _buildBottomBar(bool compact) {
-    final track = _tracks[_trackIndex];
     return Container(
-      height: compact ? 52 : 62,
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      height: compact ? 54 : 62,
+      padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 11, vertical: 5),
       decoration: BoxDecoration(
-        color: _panel,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF253440)),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF172633), Color(0xFF0E1821)],
+        ),
+        borderRadius: BorderRadius.circular(15),
+        border: Border.all(color: const Color(0xFF2A3D4C)),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x44000000),
+            blurRadius: 12,
+            offset: Offset(0, 4),
+          ),
+        ],
       ),
       child: Row(
         children: [
-          Container(
-            width: compact ? 32 : 36,
-            height: compact ? 32 : 36,
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(9),
-              gradient: const LinearGradient(
-                colors: [Color(0xFF17394A), Color(0xFF264D60)],
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-              ),
-            ),
-            child: const Icon(
-              Icons.graphic_eq_rounded,
-              color: _accent,
-              size: 22,
-            ),
-          ),
-          const SizedBox(width: 7),
           Expanded(
-            flex: 3,
+            flex: 2,
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'MEDIA PREVIEW',
+                  'RIDE SESSION',
+                  maxLines: 1,
                   style: TextStyle(
                     color: _muted,
-                    fontSize: 8,
-                    letterSpacing: 1.1,
-                    fontWeight: FontWeight.w800,
+                    fontSize: 7,
+                    letterSpacing: .9,
+                    fontWeight: FontWeight.w900,
                   ),
                 ),
                 Text(
-                  track.$1,
+                  _rideStartedAt == null ? 'READY' : _duration,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700,
+                  style: TextStyle(
+                    color: _rideStartedAt == null
+                        ? const Color(0xFF73D6B3)
+                        : Colors.white,
+                    fontSize: 10,
+                    fontWeight: FontWeight.w900,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),
-                if (!compact)
-                  Text(
-                    track.$2,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: _muted, fontSize: 9),
-                  ),
               ],
             ),
           ),
-          IconButton(
-            onPressed: () => _moveTrack(-1),
-            icon: const Icon(Icons.skip_previous_rounded),
-            iconSize: 20,
-            visualDensity: VisualDensity.compact,
-            color: Colors.white,
-          ),
-          IconButton(
-            onPressed: () => setState(() => _isPlaying = !_isPlaying),
-            icon: Icon(
-              _isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-            ),
-            iconSize: 24,
-            visualDensity: VisualDensity.compact,
-            color: _accent,
-          ),
-          IconButton(
-            onPressed: () => _moveTrack(1),
-            icon: const Icon(Icons.skip_next_rounded),
-            iconSize: 20,
-            visualDensity: VisualDensity.compact,
-            color: Colors.white,
-          ),
           const SizedBox(width: 7),
-          Container(width: 1, height: 34, color: const Color(0xFF2A3945)),
-          const SizedBox(width: 9),
-          Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                'RIDE SESSION',
-                style: TextStyle(
-                  color: _muted,
-                  fontSize: 8,
-                  letterSpacing: 1,
-                  fontWeight: FontWeight.w800,
-                ),
-              ),
-              Text(
-                _rideStartedAt == null ? 'READY' : 'RECORDING  $_duration',
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 10,
-                  fontWeight: FontWeight.w700,
-                  fontFeatures: [FontFeature.tabularFigures()],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(width: 9),
           FilledButton.icon(
             onPressed: _toggleRide,
             style: FilledButton.styleFrom(
               backgroundColor: _rideStartedAt == null
-                  ? const Color(0xFF174C45)
-                  : const Color(0xFF5A292B),
+                  ? const Color(0xFF087F70)
+                  : const Color(0xFF8B3439),
               foregroundColor: Colors.white,
               padding: EdgeInsets.symmetric(
-                horizontal: compact ? 10 : 15,
-                vertical: 11,
+                horizontal: compact ? 9 : 14,
+                vertical: compact ? 9 : 11,
               ),
               shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BorderRadius.circular(11),
               ),
               visualDensity: VisualDensity.compact,
+              elevation: 0,
             ),
             icon: Icon(
               _rideStartedAt == null
                   ? Icons.play_arrow_rounded
                   : Icons.stop_rounded,
-              size: 16,
+              size: 15,
             ),
             label: Text(
               _rideStartedAt == null ? 'START' : 'END',
               style: const TextStyle(
-                fontSize: 10,
+                fontSize: 9,
                 fontWeight: FontWeight.w900,
-                letterSpacing: .8,
+                letterSpacing: .7,
               ),
             ),
           ),
@@ -5407,26 +7720,48 @@ class _CockpitScreenState extends State<CockpitScreen> {
     );
   }
 
+  Widget _mediaControl({
+    required IconData icon,
+    required VoidCallback onPressed,
+    required double size,
+    bool accent = false,
+  }) {
+    return IconButton(
+      onPressed: onPressed,
+      icon: Icon(icon, size: size),
+      color: accent ? _accent : Colors.white,
+      visualDensity: VisualDensity.compact,
+      constraints: const BoxConstraints.tightFor(width: 32, height: 34),
+      padding: EdgeInsets.zero,
+      splashRadius: 18,
+    );
+  }
+
   Widget _statusPill(String label, Color color, IconData icon) {
     return Container(
+      constraints: const BoxConstraints(maxWidth: 150),
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
       decoration: BoxDecoration(
         color: color.withValues(alpha: .09),
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color.withValues(alpha: .25)),
+        border: Border.all(color: color.withValues(alpha: .28)),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, size: 11, color: color),
+          Icon(icon, size: 10, color: color),
           const SizedBox(width: 5),
-          Text(
-            label,
-            style: TextStyle(
-              color: color,
-              fontSize: 8,
-              letterSpacing: .6,
-              fontWeight: FontWeight.w800,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: color,
+                fontSize: 8,
+                letterSpacing: .55,
+                fontWeight: FontWeight.w900,
+              ),
             ),
           ),
         ],
@@ -5440,11 +7775,23 @@ class _CockpitScreenState extends State<CockpitScreen> {
   }) {
     return Container(
       width: double.infinity,
+      clipBehavior: Clip.antiAlias,
       padding: padding,
       decoration: BoxDecoration(
-        color: _panel,
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF253440)),
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [Color(0xFF1A2A37), Color(0xFF101A24)],
+        ),
+        borderRadius: BorderRadius.circular(15),
+        border: Border.all(color: const Color(0xFF304657)),
+        boxShadow: const [
+          BoxShadow(
+            color: Color(0x33000000),
+            blurRadius: 8,
+            offset: Offset(0, 3),
+          ),
+        ],
       ),
       child: child,
     );
@@ -5465,22 +7812,23 @@ class _CockpitScreenState extends State<CockpitScreen> {
   Widget _miniStat(String label, String value) {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
         Text(
           label,
           style: const TextStyle(
             color: _muted,
-            fontSize: 8,
-            letterSpacing: 1,
-            fontWeight: FontWeight.w800,
+            fontSize: 7,
+            letterSpacing: 1.1,
+            fontWeight: FontWeight.w900,
           ),
         ),
         Text(
           value,
           style: const TextStyle(
             color: Colors.white,
-            fontSize: 13,
-            fontWeight: FontWeight.w800,
+            fontSize: 12,
+            fontWeight: FontWeight.w900,
             fontFeatures: [FontFeature.tabularFigures()],
           ),
         ),
@@ -5490,25 +7838,35 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
   Widget _telemetryLine(String label, String value) {
     return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
+      padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
         children: [
           Expanded(
             child: Text(
               label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
               style: const TextStyle(
                 color: _muted,
-                fontSize: 9,
-                fontWeight: FontWeight.w700,
+                fontSize: 8,
+                fontWeight: FontWeight.w800,
+                letterSpacing: .4,
               ),
             ),
           ),
-          Text(
-            value,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 13,
-              fontWeight: FontWeight.w800,
+          const SizedBox(width: 6),
+          Flexible(
+            child: Text(
+              value,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.right,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 11,
+                fontWeight: FontWeight.w900,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
             ),
           ),
         ],
@@ -5568,20 +7926,29 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
   Widget _mapButton(String label, VoidCallback onTap) {
     return Material(
-      color: const Color(0xE6101922),
-      borderRadius: BorderRadius.circular(9),
+      color: const Color(0xE8101C27),
+      elevation: 2,
+      shadowColor: Colors.black54,
+      borderRadius: BorderRadius.circular(10),
       child: InkWell(
         onTap: onTap,
-        borderRadius: BorderRadius.circular(9),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: Colors.white,
-              fontSize: 9,
-              fontWeight: FontWeight.w900,
-              letterSpacing: .8,
+        borderRadius: BorderRadius.circular(10),
+        child: Container(
+          constraints: const BoxConstraints(minWidth: 48, minHeight: 34),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: const Color(0x664F7187)),
+          ),
+          child: Center(
+            child: Text(
+              label,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 8,
+                fontWeight: FontWeight.w900,
+                letterSpacing: .7,
+              ),
             ),
           ),
         ),
