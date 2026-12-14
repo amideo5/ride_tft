@@ -5,28 +5,48 @@ import 'dart:ui' as ui;
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/foundation.dart' show Factory;
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:flutter/material.dart';
-import 'package:flutter/gestures.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:geolocator/geolocator.dart' as geo;
 import 'package:flutter_compass/flutter_compass.dart';
 import 'package:geolocator_android/geolocator_android.dart' as geo_android;
-import 'package:google_maps_flutter/google_maps_flutter.dart';
+import 'package:mapbox_maps_flutter/mapbox_maps_flutter.dart' as mb;
 import 'package:audio_service/audio_service.dart' show MediaItem;
 import 'package:just_audio/just_audio.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:media_notification_service/media_notification_service.dart';
 import 'package:share_plus/share_plus.dart';
 
-// Loaded from the local .env asset before runApp().
-String _googleMapsAndroidKey = '';
-String _googleMapsRestKey = '';
+// Loaded from --dart-define=ACCESS_TOKEN or MAPBOX_ACCESS_TOKEN in .env.
+String _mapboxAccessToken = '';
+
+class LatLng {
+  const LatLng(this.latitude, this.longitude);
+  final double latitude;
+  final double longitude;
+}
+
+class _RidePolyline {
+  const _RidePolyline({required this.points, required this.color, required this.width});
+  final List<LatLng> points;
+  final Color color;
+  final double width;
+}
+
+// Mapbox Search Box requires the same UUIDv4 session token for suggest/retrieve.
+String _newMapboxSessionToken() {
+  final random = math.Random.secure();
+  final bytes = List<int>.generate(16, (_) => random.nextInt(256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  final hex = bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
+  return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+}
 const _accent = Color(0xFF70D7FF);
 const _bg = Color(0xFF070B10);
 const _panel = Color(0xFF111A23);
@@ -282,28 +302,6 @@ class _CreatePlaylistDialogState extends State<_CreatePlaylistDialog> {
 
 // High-contrast dark TFT map: local streets, arterial roads and highways each
 // use distinct luminance levels so the road network remains readable at night.
-const _googleMapNavigationStyle = r'''[
-  {"elementType":"geometry","stylers":[{"color":"#151F2A"}]},
-  {"elementType":"labels.text.fill","stylers":[{"color":"#E7F0F7"}]},
-  {"elementType":"labels.text.stroke","stylers":[{"color":"#101820"},{"weight":4}]},
-  {"featureType":"administrative","elementType":"geometry.stroke","stylers":[{"color":"#425565"}]},
-  {"featureType":"administrative","elementType":"labels.text.fill","stylers":[{"color":"#B8C8D5"}]},
-  {"featureType":"landscape","elementType":"geometry","stylers":[{"color":"#192632"}]},
-  {"featureType":"poi","elementType":"geometry","stylers":[{"color":"#213441"}]},
-  {"featureType":"poi","elementType":"labels","stylers":[{"visibility":"off"}]},
-  {"featureType":"road","elementType":"geometry","stylers":[{"color":"#899EAF"}]},
-  {"featureType":"road","elementType":"geometry.stroke","stylers":[{"color":"#344A5B"},{"weight":1.3}]},
-  {"featureType":"road.local","elementType":"geometry","stylers":[{"color":"#AFC0CE"}]},
-  {"featureType":"road.local","elementType":"geometry.stroke","stylers":[{"color":"#465B6C"},{"weight":1.2}]},
-  {"featureType":"road.arterial","elementType":"geometry","stylers":[{"color":"#C0D0DC"}]},
-  {"featureType":"road.arterial","elementType":"geometry.stroke","stylers":[{"color":"#526C80"},{"weight":1.6}]},
-  {"featureType":"road.highway","elementType":"geometry","stylers":[{"color":"#E2EDF5"}]},
-  {"featureType":"road.highway","elementType":"geometry.stroke","stylers":[{"color":"#587A96"},{"weight":2.2}]},
-  {"featureType":"road.highway.controlled_access","elementType":"geometry","stylers":[{"color":"#9FC8E8"}]},
-  {"featureType":"transit","elementType":"labels","stylers":[{"visibility":"off"}]},
-  {"featureType":"water","elementType":"geometry","stylers":[{"color":"#092638"}]}
-]''';
-
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
@@ -315,10 +313,12 @@ Future<void> main() async {
     androidNotificationChannelName: 'RIDE TFT Music',
     androidNotificationOngoing: true,
   );
-  final androidKey = dotenv.env['GOOGLE_MAPS_ANDROID_API_KEY']?.trim() ?? '';
-  final restKey = dotenv.env['GOOGLE_MAPS_REST_API_KEY']?.trim() ?? '';
-  _googleMapsAndroidKey = androidKey.startsWith('YOUR_') ? '' : androidKey;
-  _googleMapsRestKey = restKey.startsWith('YOUR_') ? '' : restKey;
+  final dartDefineToken = const String.fromEnvironment('ACCESS_TOKEN').trim();
+  final envToken = dotenv.env['MAPBOX_ACCESS_TOKEN']?.trim() ?? '';
+  _mapboxAccessToken = dartDefineToken.isNotEmpty ? dartDefineToken : envToken;
+  if (_mapboxAccessToken.isNotEmpty) {
+    mb.MapboxOptions.setAccessToken(_mapboxAccessToken);
+  }
   SystemChrome.setPreferredOrientations(const [
     DeviceOrientation.landscapeLeft,
     DeviceOrientation.landscapeRight,
@@ -367,12 +367,17 @@ class CockpitScreen extends StatefulWidget {
 }
 
 class _CockpitScreenState extends State<CockpitScreen> {
-  GoogleMapController? _map;
+  mb.MapboxMap? _map;
+  mb.CircleAnnotationManager? _mapCircleManager;
+  mb.PointAnnotationManager? _mapPointManager;
+  mb.PolylineAnnotationManager? _mapPolylineManager;
+  mb.PointAnnotation? _riderAnnotation;
+  final Map<String, Map<String, dynamic>> _mapAnnotationData = {}; 
   final Set<int> _mapPointerIds = <int>{};
   bool _manualMapGestureInProgress = false;
   bool _captureNextMapIdleZoom = false;
   double? _manualMapZoom;
-  final Set<Polyline> _mapPolylines = {};
+  final Set<_RidePolyline> _mapPolylines = {}; 
   final TextEditingController _searchController = TextEditingController();
   final ScrollController _dashboardScrollController = ScrollController();
   final PageController _navigationPageController = PageController();
@@ -401,22 +406,23 @@ class _CockpitScreenState extends State<CockpitScreen> {
   List<RouteStep> _routeSteps = [];
   List<LatLng> _routeCoordinates = [];
   List<double> _routeCumulativeMeters = [];
+  List<double?> _routeMaxSpeedsKmh = [];
   List<double> _stepProgressMeters = [];
   double _routeProgressMeters = 0;
   double? _routeRemainingMeters;
   LatLng? _matchedRoutePosition;
-  BitmapDescriptor? _riderMarkerIcon;
+  Uint8List? _riderMarkerImage;
   final FlutterTts _turnTts = FlutterTts();
   bool _turnSpeechReady = false;
   int _announcedStepIndex = -1;
   int _announcedCueLevel = 0;
   DateTime? _lastRouteProgressUpdateAt;
   int _stepIndex = 0;
-  // Google Routes travel mode. Bike is the default for this motorcycle cockpit.
+  // Logical vehicle selection. Mapbox has no dedicated motorcycle profile;
   String _travelMode = 'TWO_WHEELER';
   // Map and routing controls.
   bool _trafficEnabled = true;
-  String _mapLayer = 'TERRAIN'; // NORMAL, SATELLITE, TERRAIN, HYBRID
+  String _mapLayer = 'NORMAL'; // NORMAL, SATELLITE, TERRAIN, HYBRID
   String _mapStyleMode = 'AUTO'; // AUTO, DAY, NIGHT
   bool _hudMode = false;
   bool _avoidHighways = false;
@@ -426,15 +432,12 @@ class _CockpitScreenState extends State<CockpitScreen> {
   int _preferredAlternativeIndex = 0;
   int _selectedRouteOption = 0;
   bool _forceAlternativeSelection = false;
-  final Set<Marker> _routeFeatureMarkers = <Marker>{};
   List<Map<String, dynamic>> _routeOptions = [];
-  final Set<Marker> _poiMarkers = <Marker>{};
   List<Map<String, dynamic>> _poiResults = [];
   LatLng? _droppedPin;
   String? _droppedPinAddress;
   LatLng? _destinationPoint;
   double? _speedLimitKmh;
-  DateTime? _lastSpeedLimitLookup;
   double _fuelLevelPercent = 75;
   double _fuelTankLitres = 13.5;
   double _fuelEfficiencyKmPerLitre = 30;
@@ -582,50 +585,168 @@ class _CockpitScreenState extends State<CockpitScreen> {
     final data = await image.toByteData(format: ui.ImageByteFormat.png);
     if (data != null && mounted) {
       setState(() {
-        _riderMarkerIcon = BitmapDescriptor.bytes(
-          data.buffer.asUint8List(),
-          width: 48,
-          height: 48,
-        );
+        _riderMarkerImage = data.buffer.asUint8List();
       });
     }
     image.dispose();
     picture.dispose();
   }
 
-  Set<Marker> get _navigationMarkers {
-    final position = _position;
-    final icon = _riderMarkerIcon;
-    final markers = <Marker>{..._poiMarkers, ..._routeFeatureMarkers};
-    if (_droppedPin != null) {
-      markers.add(
-        Marker(
-          markerId: const MarkerId('ride-tft-dropped-pin'),
-          position: _droppedPin!,
-          infoWindow: const InfoWindow(
-            title: 'Dropped pin',
-            snippet: 'Tap to plan a route',
-          ),
-          onTap: _showDroppedPinActions,
-          zIndexInt: 900,
-        ),
-      );
-    }
-    if (!_gpsAvailable || position == null || icon == null) return markers;
-    final point =
-        _matchedRoutePosition ?? LatLng(position.latitude, position.longitude);
-    markers.add(
-      Marker(
-        markerId: const MarkerId('ride-tft-rider'),
-        position: point,
-        icon: icon,
-        anchor: const Offset(0.5, 0.5),
-        flat: true,
-        rotation: _effectiveHeading ?? 0,
-        zIndexInt: 1000,
-      ),
+  void _onMapCreated(mb.MapboxMap mapboxMap) {
+    _map = mapboxMap;
+    mapboxMap.addInteraction(
+      mb.TapInteraction.onMap((context) {
+        final coordinates = context.point.coordinates;
+        _handleMapTap(LatLng(coordinates.lat.toDouble(), coordinates.lng.toDouble()));
+      }),
     );
-    return markers;
+    mapboxMap.addInteraction(
+      mb.LongTapInteraction.onMap((context) {
+        final coordinates = context.point.coordinates;
+        _handleMapLongPress(LatLng(coordinates.lat.toDouble(), coordinates.lng.toDouble()));
+      }),
+    );
+    final position = _position;
+    final initial = position == null
+        ? _demoCenter
+        : LatLng(position.latitude, position.longitude);
+    unawaited(mapboxMap.setCamera(
+      mb.CameraOptions(
+        center: mb.Point(coordinates: mb.Position(initial.longitude, initial.latitude)),
+        zoom: position == null ? 15.0 : 17.0,
+        pitch: _is3d ? 55 : 0,
+        bearing: _effectiveHeading ?? 0,
+      ),
+    ));
+    if (position != null) {
+      _lastCameraUpdateAt = null;
+      _updateFollowCamera(position, force: true);
+    }
+  }
+
+  Future<void> _onMapStyleLoaded(dynamic _) async {
+    final mapboxMap = _map;
+    if (mapboxMap == null) return;
+    try {
+      _mapCircleManager = await mapboxMap.annotations.createCircleAnnotationManager();
+      _mapPointManager = await mapboxMap.annotations.createPointAnnotationManager();
+      _mapPolylineManager = await mapboxMap.annotations.createPolylineAnnotationManager();
+      _riderAnnotation = null;
+      _mapCircleManager!.tapEvents(onTap: (annotation) {
+        final data = _mapAnnotationData[annotation.id];
+        if (data == null) return;
+        if (data['kind'] == 'poi') {
+          _showPlaceDetails(Map<String, dynamic>.from(data['place'] as Map));
+        } else if (data['kind'] == 'dropped-pin') {
+          _showDroppedPinActions();
+        }
+      });
+      await _syncMapAnnotations();
+    } catch (error) {
+      _showMessage('Mapbox map layers could not be initialized: $error');
+    }
+  }
+
+  Future<void> _syncMapAnnotations() async {
+    final circles = _mapCircleManager;
+    final lines = _mapPolylineManager;
+    if (circles == null || lines == null) return;
+    try {
+      await circles.deleteAll();
+      await lines.deleteAll();
+      _mapAnnotationData.clear();
+
+      for (final line in _mapPolylines) {
+        if (line.points.length < 2) continue;
+        await lines.create(mb.PolylineAnnotationOptions(
+          geometry: mb.LineString(coordinates: line.points
+              .map((point) => mb.Position(point.longitude, point.latitude))
+              .toList()),
+          lineColor: line.color.value,
+          lineWidth: line.width,
+          lineJoin: mb.LineJoin.ROUND,
+          lineOpacity: 1.0,
+        ));
+      }
+
+      for (final place in _poiResults) {
+        final latitude = (place['latitude'] as num?)?.toDouble();
+        final longitude = (place['longitude'] as num?)?.toDouble();
+        if (latitude == null || longitude == null) continue;
+        final annotation = await circles.create(mb.CircleAnnotationOptions(
+          geometry: mb.Point(coordinates: mb.Position(longitude, latitude)),
+          circleRadius: 7,
+          circleColor: const Color(0xFF22C7A5).value,
+          circleStrokeColor: Colors.white.value,
+          circleStrokeWidth: 2,
+        ));
+        _mapAnnotationData[annotation.id] = {'kind': 'poi', 'place': place};
+      }
+
+      final pin = _droppedPin;
+      if (pin != null) {
+        final annotation = await circles.create(mb.CircleAnnotationOptions(
+          geometry: mb.Point(coordinates: mb.Position(pin.longitude, pin.latitude)),
+          circleRadius: 9,
+          circleColor: const Color(0xFFFFB547).value,
+          circleStrokeColor: Colors.white.value,
+          circleStrokeWidth: 2.5,
+        ));
+        _mapAnnotationData[annotation.id] = {'kind': 'dropped-pin'};
+      }
+      await _syncRiderAnnotation();
+    } catch (_) {
+      // A style switch can briefly invalidate native annotation managers.
+    }
+  }
+
+  Future<void> _syncRiderAnnotation() async {
+    final manager = _mapPointManager;
+    final position = _position;
+    final image = _riderMarkerImage;
+    if (manager == null || position == null || !_gpsAvailable || image == null) return;
+    final point = _matchedRoutePosition ?? LatLng(position.latitude, position.longitude);
+    final geometry = mb.Point(coordinates: mb.Position(point.longitude, point.latitude));
+    try {
+      final existing = _riderAnnotation;
+      if (existing == null) {
+        _riderAnnotation = await manager.create(mb.PointAnnotationOptions(
+          geometry: geometry,
+          image: image,
+          iconSize: 0.48,
+          iconRotate: _effectiveHeading ?? 0,
+          iconAnchor: mb.IconAnchor.CENTER,
+        ));
+      } else {
+        existing.geometry = geometry;
+        existing.iconRotate = _effectiveHeading ?? 0;
+        await manager.update(existing);
+      }
+    } catch (_) {}
+  }
+
+  String get _activeMapStyleUri {
+    final night = _mapStyleMode == 'NIGHT' ||
+        (_mapStyleMode == 'AUTO' && _isNightTime);
+    if (_mapLayer == 'SATELLITE') return mb.MapboxStyles.SATELLITE;
+    if (_mapLayer == 'TERRAIN') return mb.MapboxStyles.OUTDOORS;
+    if (_mapLayer == 'HYBRID') return mb.MapboxStyles.SATELLITE_STREETS;
+    if (_trafficEnabled) {
+      return night
+          ? 'mapbox://styles/mapbox/traffic-night-v2'
+          : 'mapbox://styles/mapbox/traffic-day-v2';
+    }
+    return night ? mb.MapboxStyles.DARK : mb.MapboxStyles.MAPBOX_STREETS;
+  }
+
+  Future<void> _applyMapStyle() async {
+    final map = _map;
+    if (map == null) return;
+    try {
+      await map.loadStyleURI(_activeMapStyleUri);
+    } catch (error) {
+      _showMessage('Could not change the Mapbox map style: $error');
+    }
   }
 
   Future<void> _speakTurnCue(String message) async {
@@ -1015,9 +1136,6 @@ class _CockpitScreenState extends State<CockpitScreen> {
 
     _position = position;
     _lastPosition = position;
-    if (previousForTrip != null && smoothedSpeed >= 10) {
-      unawaited(_refreshSpeedLimit(previousForTrip, position));
-    }
     _gpsAvailable = true;
     _locationPermissionDenied = false;
     _speedKmh = smoothedSpeed;
@@ -1039,15 +1157,6 @@ class _CockpitScreenState extends State<CockpitScreen> {
     }
     _updateNavigationProgress(position);
     _updateFollowCamera(position);
-  }
-
-  void _onMapCreated(GoogleMapController controller) {
-    _map = controller;
-    final position = _position;
-    if (position != null) {
-      _lastCameraUpdateAt = null;
-      _updateFollowCamera(position, force: true);
-    }
   }
 
   void _updateFollowCamera(geo.Position position, {bool force = false}) {
@@ -1105,26 +1214,14 @@ class _CockpitScreenState extends State<CockpitScreen> {
             .clamp(18.0, 19.25)
             .toDouble();
 
-    final camera = CameraPosition(
-      target: target,
-      // Respect a rider-selected zoom level. GPS follow still recentres on
-      // the bike, but must not reset the zoom after every location update.
-      zoom: (_manualMapZoom ?? (_navigating ? navigationZoom : 17.0))
-          .clamp(14.0, 21.0)
-          .toDouble(),
-      tilt: _is3d ? (_navigating ? 62 : 55) : 0,
+    final camera = mb.CameraOptions(
+      center: mb.Point(coordinates: mb.Position(target.longitude, target.latitude)),
+      zoom: (_manualMapZoom ?? (_navigating ? navigationZoom : 17.0)).clamp(14.0, 21.0).toDouble(),
+      pitch: _is3d ? (_navigating ? 62 : 55) : 0,
       bearing: heading,
     );
-    // A short animation makes heading/location changes feel continuous.
-    // Errors can occur if the map widget is being disposed during a route change.
-    unawaited(
-      map
-          .animateCamera(
-            CameraUpdate.newCameraPosition(camera),
-            duration: const Duration(milliseconds: 260),
-          )
-          .catchError((Object _) {}),
-    );
+    unawaited(map.easeTo(camera, mb.MapAnimationOptions(duration: 260)).catchError((Object _) {}));
+    unawaited(_syncRiderAnnotation());
   }
 
   LatLng _cameraTargetAhead(
@@ -1158,10 +1255,13 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _lastCameraUpdateAt = null;
       _updateFollowCamera(position, force: true);
     } else if (_map != null) {
-      await _map!.moveCamera(
-        CameraUpdate.newCameraPosition(
-          CameraPosition(target: _demoCenter, zoom: 15.0, tilt: _is3d ? 55 : 0),
+      await _map!.easeTo(
+        mb.CameraOptions(
+          center: mb.Point(coordinates: mb.Position(_demoCenter.longitude, _demoCenter.latitude)),
+          zoom: 15.0,
+          pitch: _is3d ? 55 : 0,
         ),
+        mb.MapAnimationOptions(duration: 300),
       );
     }
   }
@@ -1289,44 +1389,6 @@ class _CockpitScreenState extends State<CockpitScreen> {
     return hour >= 19 || hour < 6;
   }
 
-  Future<void> _refreshSpeedLimit(geo.Position from, geo.Position to) async {
-    if (_googleMapsRestKey.isEmpty) return;
-    final now = DateTime.now();
-    if (_lastSpeedLimitLookup != null &&
-        now.difference(_lastSpeedLimitLookup!) < const Duration(minutes: 2))
-      return;
-    if (!from.latitude.isFinite ||
-        !to.latitude.isFinite ||
-        geo.Geolocator.distanceBetween(
-              from.latitude,
-              from.longitude,
-              to.latitude,
-              to.longitude,
-            ) <
-            8)
-      return;
-    _lastSpeedLimitLookup = now;
-    try {
-      final path =
-          '${from.latitude},${from.longitude}|${to.latitude},${to.longitude}';
-      // Google only serves this endpoint to projects with the required Asset Tracking entitlement;
-      // this optional lookup fails closed and never guesses a posted speed limit.
-      final uri = Uri.https('roads.googleapis.com', '/v1/speedLimits', {
-        'path': path,
-        'units': 'KPH',
-        'key': _googleMapsRestKey,
-      });
-      final response = await http.get(uri).timeout(const Duration(seconds: 8));
-      if (response.statusCode != 200)
-        return; // Roads Speed Limits may not be enabled for this project.
-      final items = (jsonDecode(response.body)['speedLimits'] as List? ?? []);
-      if (items.isEmpty) return;
-      final item = items.first as Map;
-      final value = (item['speedLimit'] as num?)?.toDouble();
-      if (value != null && mounted) setState(() => _speedLimitKmh = value);
-    } catch (_) {}
-  }
-
   Future<void> _loadElevationProfile() async {
     if (_elevationSamples.isNotEmpty) {
       _showElevationSheet();
@@ -1336,37 +1398,55 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _showMessage('Plan a route before opening the elevation profile.');
       return;
     }
-    if (_googleMapsRestKey.isEmpty) {
-      _showMessage(
-        'Add GOOGLE_MAPS_REST_API_KEY and enable the Elevation API.',
-      );
+    if (_mapboxAccessToken.isEmpty) {
+      _showMessage('Add MAPBOX_ACCESS_TOKEN to .env or pass --dart-define=ACCESS_TOKEN.');
       return;
     }
     if (_elevationLoading) return;
     setState(() => _elevationLoading = true);
     try {
-      final samples = <String>[];
-      const count = 32;
-      for (var i = 0; i < count; i++) {
-        final index = (i * (_routeCoordinates.length - 1) / (count - 1))
-            .round();
-        final point = _routeCoordinates[index];
-        samples.add('${point.latitude},${point.longitude}');
-      }
-      final uri = Uri.https('maps.googleapis.com', '/maps/api/elevation/json', {
-        'locations': samples.join('|'),
-        'key': _googleMapsRestKey,
+      const count = 24;
+      final samplePoints = List<LatLng>.generate(count, (index) {
+        final routeIndex = (index * (_routeCoordinates.length - 1) / (count - 1)).round();
+        return _routeCoordinates[routeIndex];
       });
-      final response = await http.get(uri).timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200)
-        throw Exception('Elevation API HTTP ${response.statusCode}');
-      final payload = jsonDecode(response.body) as Map<String, dynamic>;
-      if (payload['status'] != 'OK')
-        throw Exception(payload['error_message'] ?? payload['status']);
-      final elevations = (payload['results'] as List? ?? [])
-          .map((e) => ((e as Map)['elevation'] as num).toDouble())
-          .toList();
-      if (mounted) setState(() => _elevationSamples = elevations);
+      final samples = await Future.wait<double?>(samplePoints.map((point) async {
+        final uri = Uri.https(
+          'api.mapbox.com',
+          '/v4/mapbox.mapbox-terrain-v2/tilequery/${point.longitude},${point.latitude}.json',
+          {
+            'layers': 'contour',
+            'limit': '50',
+            'access_token': _mapboxAccessToken,
+          },
+        );
+        try {
+          final response = await http.get(uri).timeout(const Duration(seconds: 12));
+          if (response.statusCode != 200) return null;
+          final payload = jsonDecode(response.body) as Map<String, dynamic>;
+          final features = payload['features'] as List? ?? [];
+          final elevations = <double>[];
+          for (final raw in features) {
+            if (raw is! Map) continue;
+            final properties = raw['properties'] is Map
+                ? Map<String, dynamic>.from(raw['properties'] as Map)
+                : <String, dynamic>{};
+            if (properties['ele'] is num) {
+              elevations.add((properties['ele'] as num).toDouble());
+            }
+          }
+          // Contour polygons are stacked; Mapbox recommends using the highest
+          // returned contour elevation for a point.
+          return elevations.isEmpty ? null : elevations.reduce((a, b) => a > b ? a : b);
+        } catch (_) {
+          return null;
+        }
+      }));
+      final validSamples = samples.whereType<double>().toList();
+      if (validSamples.length < 2) {
+        throw Exception('Mapbox terrain elevation data is unavailable for this route.');
+      }
+      if (mounted) setState(() => _elevationSamples = validSamples);
       if (mounted) _showElevationSheet();
     } catch (error) {
       _showMessage('Elevation profile unavailable: $error');
@@ -1412,7 +1492,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
             ),
             const SizedBox(height: 8),
             Text(
-              '${_routeDistanceLabel()} route distance · Elevation samples from Google Elevation API',
+              '${_routeDistanceLabel()} route distance · Elevation estimated from Mapbox terrain contours (10 m intervals)',
               style: const TextStyle(color: _muted, fontSize: 10),
             ),
           ],
@@ -1421,99 +1501,111 @@ class _CockpitScreenState extends State<CockpitScreen> {
     );
   }
 
-  String _googleApiError(http.Response response) {
+  String _mapboxApiError(http.Response response) {
     try {
       final data = jsonDecode(response.body);
-      if (data is Map && data['error'] is Map) {
-        return (data['error']['message'] ?? response.body).toString();
+      if (data is Map) {
+        return (data['message'] ?? data['error'] ?? response.body).toString();
       }
     } catch (_) {}
-    return response.body.isEmpty
-        ? 'HTTP ${response.statusCode}'
-        : response.body;
+    return response.body.isEmpty ? 'HTTP ${response.statusCode}' : response.body;
   }
 
   Future<void> _searchNearbyPlaces(String type, String label) async {
     final position = _position;
-    if (_googleMapsRestKey.isEmpty) {
-      _showMessage('Add GOOGLE_MAPS_REST_API_KEY to search nearby places.');
+    if (_mapboxAccessToken.isEmpty) {
+      _showMessage('Add MAPBOX_ACCESS_TOKEN to .env or pass --dart-define=ACCESS_TOKEN.');
       return;
     }
     if (position == null) {
       _showMessage('Waiting for GPS before searching nearby places.');
       return;
     }
+    const categoryMap = <String, String>{
+      'gas_station': 'gas_station',
+      'electric_vehicle_charging_station': 'electric_vehicle_charging_station',
+      'restaurant': 'restaurant',
+      'hospital': 'hospital',
+      'atm': 'atm',
+      'parking': 'parking',
+      'motorcycle_repair_shop': 'motorcycle_repair',
+    };
+    final category = categoryMap[type] ?? type;
     _showMessage('Finding nearby $label…');
     try {
-      final response = await http
-          .post(
-            Uri.https('places.googleapis.com', '/v1/places:searchNearby'),
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Goog-Api-Key': _googleMapsRestKey,
-              'X-Goog-FieldMask': 'places.id,places.displayName,places.formattedAddress,places.location,places.rating,places.userRatingCount,places.currentOpeningHours.openNow',
-            },
-            body: jsonEncode({
-              'includedTypes': [type],
-              'maxResultCount': 15,
-              'rankPreference': 'DISTANCE',
-              'regionCode': 'IN',
-              'languageCode': 'en',
-              'locationRestriction': {
-                'circle': {
-                  'center': {
-                    'latitude': position.latitude,
-                    'longitude': position.longitude,
-                  },
-                  'radius': 8000.0,
-                },
-              },
-            }),
-          )
-          .timeout(const Duration(seconds: 15));
-      if (response.statusCode != 200)
-        throw Exception(_googleApiError(response));
-      final places = (jsonDecode(response.body)['places'] as List? ?? []);
+      final uri = Uri.https(
+        'api.mapbox.com',
+        '/search/searchbox/v1/category/${Uri.encodeComponent(category)}',
+        {
+          'proximity': '${position.longitude},${position.latitude}',
+          'limit': '15',
+          'country': 'IN',
+          'language': 'en',
+          'access_token': _mapboxAccessToken,
+        },
+      );
+      var response = await http.get(uri).timeout(const Duration(seconds: 15));
+      var features = <dynamic>[];
+      if (response.statusCode == 200) {
+        features = (jsonDecode(response.body)['features'] as List? ?? []);
+      }
+      // Category availability varies by region and category ID. Fall back to
+      // Mapbox's Search Box POI search rather than leaving the nearby tool broken.
+      if (response.statusCode != 200 || features.isEmpty) {
+        final fallbackUri = Uri.https(
+          'api.mapbox.com',
+          '/search/searchbox/v1/forward',
+          {
+            'q': '$label near ${position.latitude},${position.longitude}',
+            'proximity': '${position.longitude},${position.latitude}',
+            'types': 'poi',
+            'limit': '10',
+            'country': 'IN',
+            'language': 'en',
+            'access_token': _mapboxAccessToken,
+          },
+        );
+        response = await http.get(fallbackUri).timeout(const Duration(seconds: 15));
+        if (response.statusCode != 200) {
+          throw Exception(_mapboxApiError(response));
+        }
+        features = (jsonDecode(response.body)['features'] as List? ?? []);
+      }
       final results = <Map<String, dynamic>>[];
-      final markers = <Marker>{};
-      for (final raw in places) {
+      for (final raw in features) {
         if (raw is! Map) continue;
-        final place = Map<String, dynamic>.from(raw);
-        final location = place['location'] as Map?;
-        final lat = (location?['latitude'] as num?)?.toDouble();
-        final lng = (location?['longitude'] as num?)?.toDouble();
-        final id = (place['id'] ?? '').toString();
-        if (lat == null || lng == null || id.isEmpty) continue;
+        final feature = Map<String, dynamic>.from(raw);
+        final properties = feature['properties'] is Map
+            ? Map<String, dynamic>.from(feature['properties'] as Map)
+            : <String, dynamic>{};
+        final geometry = feature['geometry'] is Map
+            ? Map<String, dynamic>.from(feature['geometry'] as Map)
+            : <String, dynamic>{};
+        final coordinates = geometry['coordinates'] as List?;
+        if (coordinates == null || coordinates.length < 2) continue;
+        final longitude = (coordinates[0] as num).toDouble();
+        final latitude = (coordinates[1] as num).toDouble();
+        final name = (properties['name'] ?? label).toString();
+        final address = (properties['full_address'] ?? properties['place_formatted'] ?? '').toString();
+        final place = <String, dynamic>{
+          'id': (properties['mapbox_id'] ?? feature['id'] ?? '').toString(),
+          'name': name,
+          'formattedAddress': address,
+          'latitude': latitude,
+          'longitude': longitude,
+          'category': label,
+        };
         place['distanceMeters'] = geo.Geolocator.distanceBetween(
-          position.latitude,
-          position.longitude,
-          lat,
-          lng,
+          position.latitude, position.longitude, latitude, longitude,
         );
         results.add(place);
-        final name = ((place['displayName'] as Map?)?['text'] ?? label)
-            .toString();
-        markers.add(
-          Marker(
-            markerId: MarkerId('poi-$id'),
-            position: LatLng(lat, lng),
-            infoWindow: InfoWindow(
-              title: name,
-              snippet: (place['formattedAddress'] ?? '').toString(),
-            ),
-            onTap: () => _showPlaceDetails(place),
-          ),
-        );
       }
+      results.sort((a, b) => (a['distanceMeters'] as num).compareTo(b['distanceMeters'] as num));
       if (!mounted) return;
-      setState(() {
-        _poiResults = results;
-        _poiMarkers
-          ..clear()
-          ..addAll(markers);
-      });
+      setState(() => _poiResults = results);
+      unawaited(_syncMapAnnotations());
       if (results.isEmpty) {
-        _showMessage('No nearby $label found in an 8 km radius.');
+        _showMessage('No nearby $label found in Mapbox search results.');
       } else {
         _showNearbyResultsSheet(label);
       }
@@ -1561,12 +1653,9 @@ class _CockpitScreenState extends State<CockpitScreen> {
                       const Divider(height: 1, color: Color(0xFF263440)),
                   itemBuilder: (context, index) {
                     final place = _poiResults[index];
-                    final name =
-                        ((place['displayName'] as Map?)?['text'] ?? 'Place')
-                            .toString();
+                    final name = (place['name'] ?? 'Place').toString();
                     final distance =
                         (place['distanceMeters'] as num?)?.toDouble() ?? 0;
-                    final rating = (place['rating'] as num?)?.toDouble();
                     return ListTile(
                       leading: const CircleAvatar(
                         backgroundColor: _panel2,
@@ -1583,7 +1672,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                         ),
                       ),
                       subtitle: Text(
-                        '${distance < 1000 ? '${distance.round()} m' : '${(distance / 1000).toStringAsFixed(1)} km'}${rating == null ? '' : ' · ★ ${rating.toStringAsFixed(1)}'}\n${place['formattedAddress'] ?? ''}',
+                        '${distance < 1000 ? '${distance.round()} m' : '${(distance / 1000).toStringAsFixed(1)} km'}\n${place['formattedAddress'] ?? ''}',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(color: _muted, fontSize: 10),
@@ -1597,10 +1686,12 @@ class _CockpitScreenState extends State<CockpitScreen> {
                           Navigator.pop(ctx);
                           final id = (place['id'] ?? '').toString();
                           _calculateRoute(
-                            ((place['displayName'] as Map?)?['text'] ??
-                                    'Selected place')
-                                .toString(),
-                            id,
+                            name,
+                            id.isEmpty ? null : id,
+                            destinationPoint: LatLng(
+                              (place['latitude'] as num).toDouble(),
+                              (place['longitude'] as num).toDouble(),
+                            ),
                             previewOnly: true,
                           );
                         },
@@ -1618,8 +1709,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
   }
 
   void _showPlaceDetails(Map<String, dynamic> place) {
-    final name = ((place['displayName'] as Map?)?['text'] ?? 'Selected place')
-        .toString();
+    final name = (place['name'] ?? 'Selected place').toString();
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: _panel,
@@ -1645,7 +1735,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
               ),
               const SizedBox(height: 8),
               Text(
-                '${place['rating'] ?? 'No rating'}${place['currentOpeningHours'] is Map ? ((place['currentOpeningHours']['openNow'] == true) ? ' · Open now' : ' · Closed / hours unavailable') : ''}',
+                '${place['category'] ?? 'Place'} · ${((place['latitude'] as num?)?.toStringAsFixed(5) ?? '')}, ${((place['longitude'] as num?)?.toStringAsFixed(5) ?? '')}',
                 style: const TextStyle(
                   color: _accent,
                   fontSize: 11,
@@ -1661,6 +1751,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                     _calculateRoute(
                       name,
                       (place['id'] ?? '').toString(),
+                      destinationPoint: LatLng((place['latitude'] as num).toDouble(), (place['longitude'] as num).toDouble()),
                       previewOnly: true,
                     );
                   },
@@ -1681,6 +1772,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _droppedPinAddress = null;
     });
     unawaited(_resolveDroppedPinAddress(point));
+    unawaited(_syncMapAnnotations());
     _showDroppedPinActions();
   }
 
@@ -1690,27 +1782,30 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _droppedPinAddress = null;
     });
     unawaited(_resolveDroppedPinAddress(point));
+    unawaited(_syncMapAnnotations());
     _showDroppedPinActions();
   }
 
   Future<void> _resolveDroppedPinAddress(LatLng point) async {
-    if (_googleMapsRestKey.isEmpty) return;
+    if (_mapboxAccessToken.isEmpty) return;
     try {
-      final uri = Uri.https('maps.googleapis.com', '/maps/api/geocode/json', {
-        'latlng': '${point.latitude},${point.longitude}',
-        'key': _googleMapsRestKey,
+      final uri = Uri.https('api.mapbox.com', '/search/searchbox/v1/reverse', {
+        'longitude': point.longitude.toString(),
+        'latitude': point.latitude.toString(),
         'language': 'en',
+        'country': 'IN',
+        'limit': '1',
+        'access_token': _mapboxAccessToken,
       });
       final response = await http.get(uri).timeout(const Duration(seconds: 8));
       if (response.statusCode != 200) return;
-      final payload = jsonDecode(response.body) as Map<String, dynamic>;
-      if (payload['status'] != 'OK') return;
-      final results = payload['results'] as List? ?? [];
-      final address = results.isEmpty
-          ? null
-          : (results.first as Map)['formatted_address']?.toString();
-      if (address != null && mounted && _droppedPin == point)
+      final features = (jsonDecode(response.body)['features'] as List? ?? []);
+      if (features.isEmpty) return;
+      final properties = (features.first as Map)['properties'] as Map?;
+      final address = (properties?['full_address'] ?? properties?['place_formatted'] ?? properties?['name'])?.toString();
+      if (address != null && mounted && _droppedPin == point) {
         setState(() => _droppedPinAddress = address);
+      }
     } catch (_) {}
   }
 
@@ -1824,6 +1919,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                         Icons.traffic_rounded,
                         () {
                           setState(() => _trafficEnabled = !_trafficEnabled);
+                          unawaited(_applyMapStyle());
                           setSheetState(() {});
                         },
                       ),
@@ -2007,6 +2103,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
     setState(
       () => _mapLayer = modes[(modes.indexOf(_mapLayer) + 1) % modes.length],
     );
+    unawaited(_applyMapStyle());
   }
 
   void _cycleMapStyleMode() {
@@ -2015,6 +2112,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
       () => _mapStyleMode =
           modes[(modes.indexOf(_mapStyleMode) + 1) % modes.length],
     );
+    unawaited(_applyMapStyle());
   }
 
   Future<void> _resetMapNorth() async {
@@ -2034,11 +2132,15 @@ class _CockpitScreenState extends State<CockpitScreen> {
     final map = _map;
     if (map != null) {
       try {
-        await map.animateCamera(
-          CameraUpdate.newCameraPosition(
-            CameraPosition(target: target, zoom: zoom, tilt: 0, bearing: 0),
-          ),
-        );
+        await map.easeTo(
+        mb.CameraOptions(
+          center: mb.Point(coordinates: mb.Position(target.longitude, target.latitude)),
+          zoom: zoom,
+          pitch: 0,
+          bearing: 0,
+        ),
+        mb.MapAnimationOptions(duration: 300),
+      );
       } catch (_) {}
     }
   }
@@ -2228,8 +2330,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                 onPressed: point == null
                     ? null
                     : () {
-                        final url =
-                            'https://www.google.com/maps?q=${point.latitude},${point.longitude}';
+                        final url = 'geo:${point.latitude},${point.longitude}?q=${point.latitude},${point.longitude}';
                         Clipboard.setData(
                           ClipboardData(text: 'RIDE TFT meet-up point: $url'),
                         );
@@ -2457,14 +2558,15 @@ class _CockpitScreenState extends State<CockpitScreen> {
   }
 
   Future<void> _openDestinationSearch() async {
-    if (_googleMapsRestKey.isEmpty) {
-      _showMessage('Add GOOGLE_MAPS_REST_API_KEY to your .env file first.');
+    if (_mapboxAccessToken.isEmpty) {
+      _showMessage('Add MAPBOX_ACCESS_TOKEN to .env or pass --dart-define=ACCESS_TOKEN.');
       return;
     }
 
     _searchController.clear();
     _suggestions = [];
     _searchDebounce?.cancel();
+    final searchSessionToken = _newMapboxSessionToken();
     var requestGeneration = 0;
 
     await showDialog<void>(
@@ -2484,71 +2586,37 @@ class _CockpitScreenState extends State<CockpitScreen> {
             final generation = ++requestGeneration;
             dialogSetState(() => _searching = true);
             try {
-              final body = <String, dynamic>{
-                'input': query,
-                'includedRegionCodes': ['in'],
-                'languageCode': 'en',
-                'regionCode': 'IN',
-                'includeQueryPredictions': false,
-              };
               final position = _position;
+              final queryParameters = <String, String>{
+                'q': query,
+                'access_token': _mapboxAccessToken,
+                'session_token': searchSessionToken,
+                'country': 'IN',
+                'language': 'en',
+                'limit': '8',
+                'types': 'address,street,place,locality,poi',
+              };
               if (position != null) {
-                body['locationBias'] = {
-                  'circle': {
-                    'center': {
-                      'latitude': position.latitude,
-                      'longitude': position.longitude,
-                    },
-                    'radius': 30000.0,
-                  },
-                };
+                queryParameters['proximity'] = '${position.longitude},${position.latitude}';
               }
-              final response = await http
-                  .post(
-                    Uri.https(
-                      'places.googleapis.com',
-                      '/v1/places:autocomplete',
-                    ),
-                    headers: {
-                      'Content-Type': 'application/json',
-                      'X-Goog-Api-Key': _googleMapsRestKey,
-                      'X-Goog-FieldMask': 'suggestions.placePrediction.placeId,suggestions.placePrediction.text,suggestions.placePrediction.structuredFormat',
-                    },
-                    body: jsonEncode(body),
-                  )
-                  .timeout(const Duration(seconds: 10));
+              final uri = Uri.https('api.mapbox.com', '/search/searchbox/v1/suggest', queryParameters);
+              final response = await http.get(uri).timeout(const Duration(seconds: 10));
               if (response.statusCode != 200) {
-                throw Exception(
-                  'Google Places returned ${response.statusCode}: ${_googleApiError(response)}',
-                );
+                throw Exception('Mapbox Search returned ${response.statusCode}: ${_mapboxApiError(response)}');
               }
               final payload = jsonDecode(response.body) as Map<String, dynamic>;
               final suggestions = <Map<String, dynamic>>[];
               for (final raw in (payload['suggestions'] as List? ?? [])) {
-                if (raw is! Map || raw['placePrediction'] is! Map) continue;
-                final prediction = Map<String, dynamic>.from(
-                  raw['placePrediction'] as Map,
-                );
-                final structured = prediction['structuredFormat'] is Map
-                    ? Map<String, dynamic>.from(
-                        prediction['structuredFormat'] as Map,
-                      )
-                    : <String, dynamic>{};
-                final mainText = structured['mainText'] is Map
-                    ? (structured['mainText']['text'] ?? '').toString()
-                    : '';
-                final secondaryText = structured['secondaryText'] is Map
-                    ? (structured['secondaryText']['text'] ?? '').toString()
-                    : '';
-                final fullText = prediction['text'] is Map
-                    ? (prediction['text']['text'] ?? '').toString()
-                    : '';
-                final placeId = (prediction['placeId'] ?? '').toString();
-                if (placeId.isEmpty) continue;
+                if (raw is! Map) continue;
+                final suggestion = Map<String, dynamic>.from(raw);
+                final name = (suggestion['name'] ?? 'Place').toString();
+                final fullText = (suggestion['full_address'] ?? suggestion['place_formatted'] ?? name).toString();
+                final mapboxId = (suggestion['mapbox_id'] ?? '').toString();
+                if (mapboxId.isEmpty) continue;
                 suggestions.add({
-                  'placeId': placeId,
-                  'name': mainText.isNotEmpty ? mainText : fullText,
-                  'address': secondaryText,
+                  'placeId': mapboxId,
+                  'name': name,
+                  'address': fullText == name ? '' : fullText,
                   'fullText': fullText,
                 });
               }
@@ -2584,19 +2652,60 @@ class _CockpitScreenState extends State<CockpitScreen> {
           Future<void> selectSuggestion(Map<String, dynamic> item) async {
             _searchDebounce?.cancel();
             final placeId = (item['placeId'] ?? '').toString();
-            final name = (item['name'] ?? 'Selected destination').toString();
-            final address = (item['address'] ?? '').toString();
             if (placeId.isEmpty) return;
-            if (!dialogContext.mounted) return;
-            Navigator.pop(dialogContext);
-            _lastRerouteAt = null;
-            _offRouteSamples = 0;
-            _routeProgressSegmentIndex = 0;
-            await _calculateRoute(
-              address.isEmpty ? name : '$name · $address',
-              placeId,
-              previewOnly: true,
-            );
+            dialogSetState(() => _searching = true);
+            try {
+              final retrieveUri = Uri.https(
+                'api.mapbox.com',
+                '/search/searchbox/v1/retrieve/${Uri.encodeComponent(placeId)}',
+                {
+                  'session_token': searchSessionToken,
+                  'access_token': _mapboxAccessToken,
+                },
+              );
+              final response = await http.get(retrieveUri).timeout(const Duration(seconds: 12));
+              if (response.statusCode != 200) {
+                throw Exception('Could not retrieve this Mapbox result: ${_mapboxApiError(response)}');
+              }
+              final payload = jsonDecode(response.body) as Map<String, dynamic>;
+              final features = payload['features'] as List? ?? [];
+              if (features.isEmpty || features.first is! Map) {
+                throw Exception('Mapbox returned no coordinates for this destination.');
+              }
+              final feature = Map<String, dynamic>.from(features.first as Map);
+              final properties = feature['properties'] is Map
+                  ? Map<String, dynamic>.from(feature['properties'] as Map)
+                  : <String, dynamic>{};
+              final geometry = feature['geometry'] is Map
+                  ? Map<String, dynamic>.from(feature['geometry'] as Map)
+                  : <String, dynamic>{};
+              final coordinates = geometry['coordinates'] as List?;
+              if (coordinates == null || coordinates.length < 2) {
+                throw Exception('Mapbox returned an invalid destination coordinate.');
+              }
+              final name = (properties['name'] ?? item['name'] ?? 'Selected destination').toString();
+              final address = (properties['full_address'] ?? properties['place_formatted'] ?? item['address'] ?? '').toString();
+              final selectedId = (properties['mapbox_id'] ?? placeId).toString();
+              if (!dialogContext.mounted) return;
+              Navigator.pop(dialogContext);
+              _lastRerouteAt = null;
+              _offRouteSamples = 0;
+              _routeProgressSegmentIndex = 0;
+              await _calculateRoute(
+                address.isEmpty ? name : '$name · $address',
+                selectedId,
+                destinationPoint: LatLng(
+                  (coordinates[1] as num).toDouble(),
+                  (coordinates[0] as num).toDouble(),
+                ),
+                previewOnly: true,
+              );
+            } catch (error) {
+              if (dialogContext.mounted) {
+                dialogSetState(() => _searching = false);
+                _showMessage('Could not select destination: $error');
+              }
+            }
           }
 
           final media = MediaQuery.of(context);
@@ -2879,7 +2988,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
                       Row(
                         children: [
                           const Text(
-                            'Powered by Google',
+                            'Powered by Mapbox',
                             style: TextStyle(color: _muted, fontSize: 9),
                           ),
                           const Spacer(),
@@ -2939,6 +3048,10 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _showMessage('Waiting for a GPS fix before calculating the route.');
       return false;
     }
+    if (_mapboxAccessToken.isEmpty) {
+      _showMessage('Add MAPBOX_ACCESS_TOKEN to .env or pass --dart-define=ACCESS_TOKEN.');
+      return false;
+    }
     if (_routeRequestInFlight) return false;
     final requestedTravelMode = travelMode ?? _travelMode;
     _routeRequestInFlight = true;
@@ -2950,142 +3063,67 @@ class _CockpitScreenState extends State<CockpitScreen> {
     }
 
     try {
-      final extraComputations = <String>[
-        'TRAFFIC_ON_POLYLINE',
-        'FLYOVER_INFO_ON_POLYLINE',
-      ];
-      if (requestedTravelMode == 'DRIVE')
-        extraComputations.add('NARROW_ROAD_INFO_ON_POLYLINE');
-      final fieldMask = <String>[
-        'routes.distanceMeters',
-        'routes.duration',
-        'routes.staticDuration',
-        'routes.polyline.encodedPolyline',
-        'routes.legs.steps.distanceMeters',
-        'routes.legs.steps.startLocation',
-        'routes.legs.steps.endLocation',
-        'routes.legs.steps.navigationInstruction.instructions',
-        'routes.legs.steps.navigationInstruction.maneuver',
-        'routes.travelAdvisory.speedReadingIntervals',
-        'routes.polylineDetails.flyoverInfo',
-      ];
-      if (requestedTravelMode == 'DRIVE')
-        fieldMask.add('routes.polylineDetails.narrowRoadInfo');
-      final requestBody = {
-        'origin': {
-          'location': {
-            'latLng': {
-              'latitude': origin.latitude,
-              'longitude': origin.longitude,
-            },
-          },
-        },
-        'destination': destinationPoint == null
-            ? {'placeId': destinationPlaceId}
-            : {
-                'location': {
-                  'latLng': {
-                    'latitude': destinationPoint.latitude,
-                    'longitude': destinationPoint.longitude,
-                  },
-                },
-              },
-        'travelMode': requestedTravelMode,
-        'routingPreference': _routePreference == 'FASTEST'
-            ? 'TRAFFIC_AWARE_OPTIMAL'
-            : 'TRAFFIC_AWARE',
-        'computeAlternativeRoutes': true,
-        'extraComputations': extraComputations,
-        'routeModifiers': {
-          'avoidHighways': _avoidHighways,
-          'avoidTolls': _avoidTolls,
-        },
-        'languageCode': 'en-IN',
-        'units': 'METRIC',
+      final destination = destinationPoint ?? _destinationPoint;
+      if (destination == null) {
+        throw Exception('Choose a destination from Mapbox search results first.');
+      }
+      final profile = _trafficEnabled ? 'driving-traffic' : 'driving';
+      final coordinates = '${origin.longitude},${origin.latitude};${destination.longitude},${destination.latitude}';
+      final query = <String, String>{
+        'alternatives': 'true',
+        'geometries': 'geojson',
+        'overview': 'full',
+        'steps': 'true',
+        'annotations': _trafficEnabled ? 'maxspeed,congestion,distance,duration' : 'maxspeed,distance,duration',
+        'language': 'en',
+        'access_token': _mapboxAccessToken,
       };
-      final routesUri = Uri.https(
-        'routes.googleapis.com',
-        '/directions/v2:computeRoutes',
+      final excluded = <String>[];
+      if (_avoidHighways) excluded.add('motorway');
+      if (_avoidTolls) excluded.add('toll');
+      if (excluded.isNotEmpty) query['exclude'] = excluded.join(',');
+      final directionsUri = Uri.https(
+        'api.mapbox.com',
+        '/directions/v5/mapbox/$profile/$coordinates',
+        query,
       );
-      var response = await http
-          .post(
-            routesUri,
-            headers: {
-              'Content-Type': 'application/json',
-              'X-Goog-Api-Key': _googleMapsRestKey,
-              'X-Goog-FieldMask': fieldMask.join(','),
-            },
-            body: jsonEncode(requestBody),
-          )
-          .timeout(const Duration(seconds: 20));
-      if (response.statusCode != 200) {
-        final failure = _googleApiError(response);
-        final lowerFailure = failure.toLowerCase();
-        // Flyover/narrow-road metadata is a pre-GA India-only extension. Retry
-        // without that optional metadata when it is unsupported for a route.
-        if (lowerFailure.contains('flyover') ||
-            lowerFailure.contains('narrow') ||
-            lowerFailure.contains('extra computation') ||
-            lowerFailure.contains('extracomputations') ||
-            lowerFailure.contains('traffic_on_polyline')) {
-          final fallbackBody = Map<String, dynamic>.from(requestBody)
-            ..remove('extraComputations');
-          final fallbackFields = fieldMask
-              .where(
-                (field) =>
-                    !field.contains('travelAdvisory') &&
-                    !field.contains('polylineDetails'),
-              )
-              .toList();
-          response = await http
-              .post(
-                routesUri,
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Goog-Api-Key': _googleMapsRestKey,
-                  'X-Goog-FieldMask': fallbackFields.join(','),
-                },
-                body: jsonEncode(fallbackBody),
-              )
-              .timeout(const Duration(seconds: 20));
-        }
-      }
-      if (response.statusCode != 200) {
-        throw Exception(
-          'Google Routes returned ${response.statusCode}: ${_googleApiError(response)}',
+      var response = await http.get(directionsUri).timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200 && profile == 'driving-traffic') {
+        // Traffic-aware routing is not available in every region. Fall back to
+        // Mapbox's standard road-driving profile without using another provider.
+        final fallbackQuery = Map<String, String>.from(query);
+        // Congestion is exclusive to driving-traffic. Keep maxspeed on the
+        // standard driving profile so the speed-limit HUD can still work.
+        fallbackQuery['annotations'] = 'maxspeed,distance,duration';
+        final fallbackUri = Uri.https(
+          'api.mapbox.com',
+          '/directions/v5/mapbox/driving/$coordinates',
+          fallbackQuery,
         );
+        response = await http.get(fallbackUri).timeout(const Duration(seconds: 20));
       }
-
+      if (response.statusCode != 200) {
+        throw Exception('Mapbox Directions returned ${response.statusCode}: ${_mapboxApiError(response)}');
+      }
       final payload = jsonDecode(response.body) as Map<String, dynamic>;
       final routes = payload['routes'] as List?;
       if (routes == null || routes.isEmpty) {
-        final modeLabel = requestedTravelMode == 'DRIVE'
-            ? 'car'
-            : 'two-wheeler';
-        throw Exception('Google did not return a $modeLabel route.');
+        throw Exception('Mapbox did not return a route for this destination.');
       }
-      final routeMaps = routes
-          .whereType<Map>()
-          .map((e) => Map<String, dynamic>.from(e))
-          .toList();
-      if (routeMaps.isEmpty)
-        throw Exception('Google did not return route details.');
+      final routeMaps = routes.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList();
+      if (routeMaps.isEmpty) throw Exception('Mapbox returned no route details.');
       _routeOptions = routeMaps.asMap().entries.map((entry) {
         final item = entry.value;
+        final geometry = item['geometry'] is Map ? Map<String, dynamic>.from(item['geometry'] as Map) : <String, dynamic>{};
         return <String, dynamic>{
           'index': entry.key,
-          'distanceMeters': (item['distanceMeters'] as num?)?.toDouble() ?? 0,
-          'durationSeconds': _parseGoogleDurationSeconds(
-            item['duration'] ?? item['staticDuration'],
-          ),
-          'polyline':
-              (item['polyline'] as Map?)?['encodedPolyline']?.toString() ?? '',
+          'distanceMeters': (item['distance'] as num?)?.toDouble() ?? 0,
+          'durationSeconds': (item['duration'] as num?)?.toDouble() ?? 0,
+          'coordinates': geometry['coordinates'] ?? const [],
         };
       }).toList();
       var selectedIndex = 0;
-      if (_forceAlternativeSelection &&
-          _preferredAlternativeIndex >= 0 &&
-          _preferredAlternativeIndex < routeMaps.length) {
+      if (_forceAlternativeSelection && _preferredAlternativeIndex >= 0 && _preferredAlternativeIndex < routeMaps.length) {
         selectedIndex = _preferredAlternativeIndex;
       } else if (_routePreference == 'SHORTEST') {
         selectedIndex = _indexOfMin(_routeOptions, 'distanceMeters');
@@ -3096,102 +3134,89 @@ class _CockpitScreenState extends State<CockpitScreen> {
       }
       _selectedRouteOption = selectedIndex;
       final route = routeMaps[selectedIndex];
-      final encodedPolyline =
-          (route['polyline'] as Map?)?['encodedPolyline']?.toString() ?? '';
-      final points = _decodeGooglePolyline(encodedPolyline);
-      if (points.length < 2) {
-        throw Exception('Route geometry was missing from the response.');
+      final geometry = route['geometry'] is Map ? Map<String, dynamic>.from(route['geometry'] as Map) : <String, dynamic>{};
+      final rawCoordinates = geometry['coordinates'] as List? ?? [];
+      final points = <LatLng>[];
+      for (final raw in rawCoordinates) {
+        if (raw is List && raw.length >= 2) {
+          points.add(LatLng((raw[1] as num).toDouble(), (raw[0] as num).toDouble()));
+        }
       }
+      if (points.length < 2) throw Exception('Mapbox route geometry was missing from the response.');
 
       final steps = <RouteStep>[];
       for (final legRaw in (route['legs'] as List? ?? [])) {
         if (legRaw is! Map) continue;
-        for (final stepRaw in (legRaw['steps'] as List? ?? [])) {
+        final leg = Map<String, dynamic>.from(legRaw);
+        for (final stepRaw in (leg['steps'] as List? ?? [])) {
           if (stepRaw is! Map) continue;
           final step = Map<String, dynamic>.from(stepRaw);
-          final instructionData = step['navigationInstruction'] is Map
-              ? Map<String, dynamic>.from(step['navigationInstruction'] as Map)
+          final maneuver = step['maneuver'] is Map
+              ? Map<String, dynamic>.from(step['maneuver'] as Map)
               : <String, dynamic>{};
-          final maneuver = (instructionData['maneuver'] ?? '').toString();
-          // DEPART is not an upcoming junction turn. The first actionable step
-          // should be the next turn/roundabout/merge along the planned route.
-          if (maneuver.toUpperCase().contains('DEPART')) continue;
-
-          final startLocation = step['startLocation'] is Map
-              ? Map<String, dynamic>.from(step['startLocation'] as Map)
-              : <String, dynamic>{};
-          final endLocation = step['endLocation'] is Map
-              ? Map<String, dynamic>.from(step['endLocation'] as Map)
-              : <String, dynamic>{};
-          final routeStepLocation = startLocation['latLng'] is Map
-              ? Map<String, dynamic>.from(startLocation['latLng'] as Map)
-              : (endLocation['latLng'] is Map
-                    ? Map<String, dynamic>.from(endLocation['latLng'] as Map)
-                    : <String, dynamic>{});
-          final latitude = (routeStepLocation['latitude'] as num?)?.toDouble();
-          final longitude = (routeStepLocation['longitude'] as num?)
-              ?.toDouble();
-          if (latitude == null || longitude == null) continue;
-
-          final instruction = (instructionData['instructions'] ?? 'Continue')
-              .toString()
-              .replaceAll(RegExp(r'<[^>]*>'), ' ')
-              .replaceAll('&nbsp;', ' ')
-              .replaceAll('&amp;', '&')
-              .replaceAll(RegExp(r'\s+'), ' ')
-              .trim();
-          steps.add(
-            RouteStep(
-              instruction: instruction,
-              roadName: '',
-              distanceMeters: (step['distanceMeters'] as num?)?.toDouble() ?? 0,
-              location: LatLng(latitude, longitude),
-              type: maneuver,
-              modifier: '',
-            ),
-          );
+          final maneuverType = (maneuver['type'] ?? '').toString();
+          if (maneuverType.toLowerCase() == 'depart' || maneuverType.toLowerCase() == 'arrive') continue;
+          final location = maneuver['location'] as List?;
+          if (location == null || location.length < 2) continue;
+          final instruction = (maneuver['instruction'] ?? step['name'] ?? 'Continue').toString().trim();
+          steps.add(RouteStep(
+            instruction: instruction,
+            roadName: (step['name'] ?? '').toString(),
+            distanceMeters: (step['distance'] as num?)?.toDouble() ?? 0,
+            location: LatLng((location[1] as num).toDouble(), (location[0] as num).toDouble()),
+            type: maneuverType,
+            modifier: (maneuver['modifier'] ?? '').toString(),
+          ));
         }
       }
 
-      // Routes API returns protobuf Duration values such as "1234s".
-      // Prefer duration, then staticDuration as a fallback. Do not interpret
-      // the raw string as minutes or milliseconds.
-      final durationSeconds = _parseGoogleDurationSeconds(
-        route['duration'] ?? route['staticDuration'],
-      );
-      final distanceMeters = (route['distanceMeters'] as num?)?.toDouble();
+      final routeMaxSpeedsKmh = <double?>[];
+      final routeLegs = route['legs'] as List? ?? [];
+      final firstRouteLeg = routeLegs.isNotEmpty && routeLegs.first is Map
+          ? routeLegs.first as Map
+          : null;
+      final routeAnnotation = firstRouteLeg?['annotation'] as Map?;
+      final maxSpeedAnnotations = routeAnnotation?['maxspeed'] as List? ?? [];
+      for (final rawSpeed in maxSpeedAnnotations) {
+        if (rawSpeed is! Map) {
+          routeMaxSpeedsKmh.add(null);
+          continue;
+        }
+        final speedValue = rawSpeed['speed'];
+        if (speedValue is! num) {
+          routeMaxSpeedsKmh.add(null);
+          continue;
+        }
+        final unit = (rawSpeed['unit'] ?? 'km/h').toString().toLowerCase();
+        final speedKmh = unit == 'mph' ? speedValue.toDouble() * 1.609344 : speedValue.toDouble();
+        routeMaxSpeedsKmh.add(speedKmh.isFinite && speedKmh > 0 ? speedKmh : null);
+      }
+
+      final durationSeconds = (route['duration'] as num?)?.toDouble() ?? 0;
+      final distanceMeters = (route['distance'] as num?)?.toDouble();
       final cumulativeMeters = <double>[0.0];
       for (var i = 0; i < points.length - 1; i++) {
         final segmentMeters = geo.Geolocator.distanceBetween(
-          points[i].latitude,
-          points[i].longitude,
-          points[i + 1].latitude,
-          points[i + 1].longitude,
+          points[i].latitude, points[i].longitude,
+          points[i + 1].latitude, points[i + 1].longitude,
         );
         cumulativeMeters.add(cumulativeMeters.last + segmentMeters);
       }
-      // A maneuver belongs to its real Google Routes endLocation, not to a
-      // proportional share of the route. Proportional estimates drift badly
-      // on long routes and can announce the wrong turn too early or too late.
       final stepProgressMeters = <double>[];
       var previousStepProgress = 0.0;
       for (final step in steps) {
-        final progress = _routeDistanceAtPoint(
-          step.location,
-          points,
-          cumulativeMeters,
-        );
+        final progress = _routeDistanceAtPoint(step.location, points, cumulativeMeters);
         previousStepProgress = math.max(previousStepProgress, progress);
         stepProgressMeters.add(previousStepProgress);
       }
-      if (durationSeconds <= 0) {
-        throw Exception('Google returned a route without a valid travel time.');
-      }
+      if (durationSeconds <= 0) throw Exception('Mapbox returned a route without a valid travel time.');
 
       if (!mounted) return false;
       setState(() {
         _routeCoordinates = points;
         _routeCumulativeMeters = cumulativeMeters;
+        _routeMaxSpeedsKmh = routeMaxSpeedsKmh;
+        _speedLimitKmh = routeMaxSpeedsKmh.isNotEmpty ? routeMaxSpeedsKmh.first : null;
         _stepProgressMeters = stepProgressMeters;
         _routeProgressMeters = 0;
         _routeRemainingMeters = distanceMeters ?? cumulativeMeters.last;
@@ -3213,135 +3238,57 @@ class _CockpitScreenState extends State<CockpitScreen> {
         _mapPolylines..clear();
         for (var i = 0; i < _routeOptions.length; i++) {
           if (i == selectedIndex) continue;
-          final altPoints = _decodeGooglePolyline(
-            (_routeOptions[i]['polyline'] ?? '').toString(),
-          );
-          if (altPoints.length > 1) {
-            _mapPolylines.add(
-              Polyline(
-                polylineId: PolylineId('route-alternative-$i'),
-                points: altPoints,
-                color: const Color(0x887C9AAF),
-                width: 6,
-                zIndex: 2,
-                consumeTapEvents: false,
-              ),
-            );
+          final raw = _routeOptions[i]['coordinates'] as List? ?? [];
+          final alternate = <LatLng>[];
+          for (final coordinate in raw) {
+            if (coordinate is List && coordinate.length >= 2) {
+              alternate.add(LatLng((coordinate[1] as num).toDouble(), (coordinate[0] as num).toDouble()));
+            }
+          }
+          if (alternate.length > 1) {
+            _mapPolylines.add(_RidePolyline(
+              points: alternate,
+              color: const Color(0x887C9AAF),
+              width: 5,
+            ));
           }
         }
         _mapPolylines
-          ..add(
-            Polyline(
-              polylineId: const PolylineId('route-casing'),
-              points: points,
-              color: const Color(0xFF082B63),
-              width: 18,
-              startCap: Cap.roundCap,
-              endCap: Cap.roundCap,
-              jointType: JointType.round,
-              zIndex: 4,
-            ),
-          )
-          ..add(
-            Polyline(
-              polylineId: const PolylineId('active-route'),
-              points: points,
-              color: const Color(0xFF0066FF),
-              width: 11,
-              startCap: Cap.roundCap,
-              endCap: Cap.roundCap,
-              jointType: JointType.round,
-              zIndex: 5,
-            ),
-          );
-        final advisory = route['travelAdvisory'] as Map?;
-        final trafficIntervals =
-            advisory?['speedReadingIntervals'] as List? ?? [];
-        for (
-          var trafficIndex = 0;
-          trafficIndex < trafficIntervals.length;
-          trafficIndex++
-        ) {
-          final interval = trafficIntervals[trafficIndex] as Map;
-          final first =
-              (interval['startPolylinePointIndex'] as num?)?.toInt() ?? 0;
-          final last =
-              (interval['endPolylinePointIndex'] as num?)?.toInt() ??
-              (points.length - 1);
-          final fromIndex = first.clamp(0, points.length - 1).toInt();
-          final toIndex = last.clamp(0, points.length - 1).toInt();
-          if (toIndex <= fromIndex) continue;
-          final speed = (interval['speed'] ?? 'NORMAL')
-              .toString()
-              .toUpperCase();
-          final trafficColor = speed.contains('JAM')
-              ? const Color(0xFFFF4545)
-              : speed.contains('SLOW')
-              ? const Color(0xFFFFB547)
-              : const Color(0xFF4BD59A);
-          _mapPolylines.add(
-            Polyline(
-              polylineId: PolylineId('traffic-$trafficIndex'),
-              points: points.sublist(fromIndex, toIndex + 1),
-              color: trafficColor,
-              width: 7,
-              zIndex: 6,
-            ),
-          );
-        }
-        _routeFeatureMarkers.clear();
-        final polylineDetails = route['polylineDetails'] as Map?;
-        final flyovers = polylineDetails?['flyoverInfo'] as List? ?? [];
-        for (
-          var featureIndex = 0;
-          featureIndex < flyovers.length;
-          featureIndex++
-        ) {
-          final feature = flyovers[featureIndex] as Map;
-          final bounds = feature['polylinePointIndex'] as Map?;
-          final start = (bounds?['startIndex'] as num?)?.toInt() ?? 0;
-          final end = (bounds?['endIndex'] as num?)?.toInt() ?? start;
-          final center = ((start + end) / 2)
-              .round()
-              .clamp(0, points.length - 1)
-              .toInt();
-          _routeFeatureMarkers.add(
-            Marker(
-              markerId: MarkerId('flyover-$featureIndex'),
-              position: points[center],
-              icon: BitmapDescriptor.defaultMarkerWithHue(
-                BitmapDescriptor.hueAzure,
-              ),
-              infoWindow: const InfoWindow(
-                title: 'Flyover / elevated road',
-                snippet: 'Stay on the highlighted route and follow road signs',
-              ),
-            ),
-          );
-        }
-        final narrowRoads = polylineDetails?['narrowRoadInfo'] as List? ?? [];
-        for (
-          var featureIndex = 0;
-          featureIndex < narrowRoads.length;
-          featureIndex++
-        ) {
-          final feature = narrowRoads[featureIndex] as Map;
-          final bounds = feature['polylinePointIndex'] as Map?;
-          final start = (bounds?['startIndex'] as num?)?.toInt() ?? 0;
-          final center = start.clamp(0, points.length - 1).toInt();
-          _routeFeatureMarkers.add(
-            Marker(
-              markerId: MarkerId('narrow-road-$featureIndex'),
-              position: points[center],
-              icon: BitmapDescriptor.defaultMarkerWithHue(
-                BitmapDescriptor.hueOrange,
-              ),
-              infoWindow: const InfoWindow(
-                title: 'Narrow road',
-                snippet: 'Reduce speed and ride carefully',
-              ),
-            ),
-          );
+          ..add(_RidePolyline(points: points, color: const Color(0xFF082B63), width: 16))
+          ..add(_RidePolyline(points: points, color: const Color(0xFF0066FF), width: 9));
+
+        // Mapbox returns congestion per route segment when the region/profile
+        // supports traffic. Draw contiguous congestion segments over the route.
+        if (_trafficEnabled) {
+          final legs = route['legs'] as List? ?? [];
+          final firstLeg = legs.isNotEmpty && legs.first is Map ? legs.first as Map : null;
+          final annotation = firstLeg?['annotation'] as Map?;
+          final congestion = annotation?['congestion'] as List? ?? [];
+          var start = 0;
+          while (start < congestion.length && start < points.length - 1) {
+            final level = congestion[start].toString().toLowerCase();
+            var end = start + 1;
+            while (end < congestion.length && end < points.length - 1 && congestion[end].toString().toLowerCase() == level) {
+              end++;
+            }
+            final color = level == 'severe'
+                ? const Color(0xFFFF4545)
+                : level == 'heavy'
+                    ? const Color(0xFFFF8A3D)
+                    : level == 'moderate'
+                        ? const Color(0xFFFFC247)
+                        : level == 'low'
+                            ? const Color(0xFF4BD59A)
+                            : const Color(0xFF7C9AAF);
+            if (end > start) {
+              _mapPolylines.add(_RidePolyline(
+                points: points.sublist(start, math.min(end + 1, points.length)),
+                color: color,
+                width: 5,
+              ));
+            }
+            start = end;
+          }
         }
         _navigating = !previewOnly;
         _routePreviewMode = previewOnly;
@@ -3359,21 +3306,17 @@ class _CockpitScreenState extends State<CockpitScreen> {
       }
       final cameraPosition = _position ?? origin;
       _lastCameraUpdateAt = null;
+      unawaited(_syncMapAnnotations());
       if (previewOnly && _map != null) {
         try {
-          final sw = LatLng(
-            points.map((e) => e.latitude).reduce((a, b) => a < b ? a : b),
-            points.map((e) => e.longitude).reduce((a, b) => a < b ? a : b),
-          );
-          final ne = LatLng(
-            points.map((e) => e.latitude).reduce((a, b) => a > b ? a : b),
-            points.map((e) => e.longitude).reduce((a, b) => a > b ? a : b),
-          );
-          await _map!.animateCamera(
-            CameraUpdate.newLatLngBounds(
-              LatLngBounds(southwest: sw, northeast: ne),
-              64,
+          final middle = points[points.length ~/ 2];
+          await _map!.easeTo(
+            mb.CameraOptions(
+              center: mb.Point(coordinates: mb.Position(middle.longitude, middle.latitude)),
+              zoom: 11.5,
+              pitch: 0,
             ),
+            mb.MapAnimationOptions(duration: 450),
           );
         } catch (_) {
           _updateFollowCamera(cameraPosition, force: true);
@@ -3382,13 +3325,9 @@ class _CockpitScreenState extends State<CockpitScreen> {
         _updateFollowCamera(cameraPosition, force: true);
       }
       if (requestedTravelMode == 'TWO_WHEELER') {
-        _showMessage(
-          'Google two-wheeler route ready. Two-wheeler routes are beta; follow road signs and ride safely.',
-        );
+        _showMessage('Mapbox road route ready. This is not a motorcycle-specific routing profile; follow road signs and ride safely.');
       } else {
-        _showMessage(
-          'Google car route ready. Follow road signs and drive safely.',
-        );
+        _showMessage('Mapbox driving route ready. Follow road signs and drive safely.');
       }
       return true;
     } catch (error) {
@@ -3517,48 +3456,6 @@ class _CockpitScreenState extends State<CockpitScreen> {
         ),
       ),
     );
-  }
-
-  double _parseGoogleDurationSeconds(dynamic value) {
-    if (value is num) return value.toDouble();
-    if (value == null) return 0;
-    final text = value.toString().trim();
-    final match = RegExp(r'^([0-9]+(?:\.[0-9]+)?)s$').firstMatch(text);
-    if (match == null) return 0;
-    return double.tryParse(match.group(1)!) ?? 0;
-  }
-
-  List<LatLng> _decodeGooglePolyline(String encoded) {
-    final points = <LatLng>[];
-    var index = 0;
-    var latitude = 0;
-    var longitude = 0;
-    while (index < encoded.length) {
-      var result = 0;
-      var shift = 0;
-      int byte;
-      do {
-        if (index >= encoded.length) return points;
-        byte = encoded.codeUnitAt(index++) - 63;
-        result |= (byte & 0x1f) << shift;
-        shift += 5;
-      } while (byte >= 0x20);
-      final deltaLatitude = (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
-      latitude += deltaLatitude;
-
-      result = 0;
-      shift = 0;
-      do {
-        if (index >= encoded.length) return points;
-        byte = encoded.codeUnitAt(index++) - 63;
-        result |= (byte & 0x1f) << shift;
-        shift += 5;
-      } while (byte >= 0x20);
-      final deltaLongitude = (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
-      longitude += deltaLongitude;
-      points.add(LatLng(latitude / 1e5, longitude / 1e5));
-    }
-    return points;
   }
 
   double _routeDistanceAtPoint(
@@ -3695,6 +3592,11 @@ class _CockpitScreenState extends State<CockpitScreen> {
     _routeProgressSegmentIndex = math
         .max(_routeProgressSegmentIndex, nearestIndex)
         .toInt();
+    if (_routeProgressSegmentIndex < _routeMaxSpeedsKmh.length) {
+      _speedLimitKmh = _routeMaxSpeedsKmh[_routeProgressSegmentIndex];
+    } else {
+      _speedLimitKmh = null;
+    }
     final segmentLength =
         _routeCumulativeMeters[nearestIndex + 1] -
         _routeCumulativeMeters[nearestIndex];
@@ -3770,7 +3672,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _showMessage('You have arrived at your destination.');
     }
 
-    // Step locations are Google Routes step START locations (where the action
+    // Step locations are Mapbox Directions step START locations (where the action
     // happens). Keep the current instruction visible until the rider has
     // physically passed that maneuver, then show the next action.
     var advancedStep = false;
@@ -3992,7 +3894,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
     if (maneuver.contains('NAME_CHANGE')) return 'CONTINUE';
 
     // Never turn a compass heading such as HEAD SOUTHWEST into turn guidance.
-    // If Google's enum is unspecified, infer only an explicit left/right action.
+    // If The routing engine's enum is unspecified, infer only an explicit left/right action.
     final instruction = step.instruction.toLowerCase();
     if (RegExp(r'\b(left|turn left)\b').hasMatch(instruction))
       return 'TURN LEFT';
@@ -4179,6 +4081,8 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _routeSteps = [];
       _routeCoordinates = [];
       _routeCumulativeMeters = [];
+      _routeMaxSpeedsKmh = [];
+      _speedLimitKmh = null;
       _stepProgressMeters = [];
       _routeProgressMeters = 0;
       _routeRemainingMeters = null;
@@ -4190,15 +4094,15 @@ class _CockpitScreenState extends State<CockpitScreen> {
       _offRouteSamples = 0;
       _lastOffRouteCheckAt = null;
       _mapPolylines.clear();
+      unawaited(_syncMapAnnotations());
       _destinationName = null;
       _destinationPlaceId = null;
       _destinationPoint = null;
       _routeOptions = [];
-      _poiMarkers.clear();
-      _routeFeatureMarkers.clear();
       _droppedPin = null;
       _droppedPinAddress = null;
     });
+    unawaited(_syncMapAnnotations());
     unawaited(_turnTts.stop());
   }
 
@@ -6360,7 +6264,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
         return Stack(
           fit: StackFit.expand,
           children: [
-            if (_googleMapsAndroidKey.isNotEmpty)
+            if (_mapboxAccessToken.isNotEmpty)
               Listener(
                 onPointerDown: (event) {
                   _mapPointerIds.add(event.pointer);
@@ -6386,50 +6290,11 @@ class _CockpitScreenState extends State<CockpitScreen> {
                     _manualMapGestureInProgress = false;
                   }
                 },
-                child: GoogleMap(
-                  initialCameraPosition: CameraPosition(
-                    target: _position == null
-                        ? _demoCenter
-                        : LatLng(_position!.latitude, _position!.longitude),
-                    zoom: _position == null ? 15.0 : 17.0,
-                    tilt: _is3d ? 55 : 0,
-                    bearing: _effectiveHeading ?? 0,
-                  ),
+                child: mb.MapWidget(
+                  styleUri: _activeMapStyleUri,
                   onMapCreated: _onMapCreated,
-                  onTap: _handleMapTap,
-                  onLongPress: _handleMapLongPress,
-                  mapType: _mapLayer == 'SATELLITE'
-                      ? MapType.satellite
-                      : _mapLayer == 'TERRAIN'
-                      ? MapType.terrain
-                      : _mapLayer == 'HYBRID'
-                      ? MapType.hybrid
-                      : MapType.normal,
-                  style:
-                      (_mapStyleMode == 'NIGHT' ||
-                          (_mapStyleMode == 'AUTO' && _isNightTime))
-                      ? _googleMapNavigationStyle
-                      : null,
-                  buildingsEnabled: true,
-                  compassEnabled: false,
-                  myLocationEnabled: false,
-                  myLocationButtonEnabled: false,
-                  mapToolbarEnabled: false,
-                  zoomControlsEnabled: false,
-                  trafficEnabled: _trafficEnabled,
-                  rotateGesturesEnabled: true,
-                  tiltGesturesEnabled: true,
-                  zoomGesturesEnabled: true,
-                  scrollGesturesEnabled: true,
-                  gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
-                    Factory<OneSequenceGestureRecognizer>(
-                      () => ScaleGestureRecognizer(),
-                    ),
-                  },
-                  onCameraMove: _onMapCameraMove,
-                  onCameraIdle: _onMapCameraIdle,
-                  markers: _navigationMarkers,
-                  polylines: _mapPolylines,
+                  onStyleLoadedListener: _onMapStyleLoaded,
+                  onMapIdleListener: (_) => unawaited(_onMapCameraIdle()),
                 ),
               )
             else
@@ -6448,14 +6313,14 @@ class _CockpitScreenState extends State<CockpitScreen> {
                 right: 104,
                 child: _navigationBanner(),
               ),
-            if (_googleMapsAndroidKey.isEmpty)
+            if (_mapboxAccessToken.isEmpty)
               Positioned(
                 left: 18,
                 bottom: 22,
                 child: _mapTag(
                   icon: Icons.layers_rounded,
                   title: 'MAP PREVIEW',
-                  subtitle: 'ADD GOOGLE MAPS ANDROID KEY',
+                  subtitle: 'ADD MAPBOX ACCESS TOKEN',
                 ),
               ),
             if (!_navigating && !_routePreviewMode)
@@ -7035,42 +6900,37 @@ class _CockpitScreenState extends State<CockpitScreen> {
     );
   }
 
-  void _onMapCameraMove(CameraPosition position) {
-    // Capture only zoom changes made during a two-finger map gesture. Camera
-    // animations initiated by GPS follow must not overwrite this preference.
-    if (_manualMapGestureInProgress && position.zoom.isFinite) {
-      _manualMapZoom = position.zoom.clamp(14.0, 21.0).toDouble();
-    }
+  Future<void> _captureMapZoom() async {
+    final map = _map;
+    if (map == null) return;
+    try {
+      final state = await map.getCameraState();
+      if (state.zoom.isFinite) _manualMapZoom = state.zoom.clamp(14.0, 21.0).toDouble();
+    } catch (_) {}
   }
 
   Future<void> _onMapCameraIdle() async {
     if (!_captureNextMapIdleZoom || _mapPointerIds.length >= 2) return;
     _captureNextMapIdleZoom = false;
-    final map = _map;
-    if (map == null) return;
-    try {
-      final zoom = await map.getZoomLevel();
-      if (zoom.isFinite) {
-        _manualMapZoom = zoom.clamp(14.0, 21.0).toDouble();
-      }
-    } catch (_) {
-      // The map may be detaching during a page transition.
-    }
+    await _captureMapZoom();
   }
 
   Future<void> _changeMapZoom(double delta) async {
     final map = _map;
     if (map == null) return;
     try {
-      final currentZoom = await map.getZoomLevel();
-      final nextZoom = (currentZoom + delta).clamp(14.0, 21.0).toDouble();
+      final current = await map.getCameraState();
+      final nextZoom = (current.zoom + delta).clamp(14.0, 21.0).toDouble();
       _manualMapZoom = nextZoom;
       final position = _position;
       if (_followRide && position != null) {
         _lastCameraUpdateAt = null;
         _updateFollowCamera(position, force: true);
       } else {
-        await map.animateCamera(CameraUpdate.zoomTo(nextZoom));
+        await map.easeTo(
+          mb.CameraOptions(zoom: nextZoom),
+          mb.MapAnimationOptions(duration: 180),
+        );
       }
     } catch (_) {
       _showMessage('Map zoom is temporarily unavailable.');
@@ -7105,7 +6965,7 @@ class _CockpitScreenState extends State<CockpitScreen> {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (_googleMapsAndroidKey.isNotEmpty)
+          if (_mapboxAccessToken.isNotEmpty)
             Listener(
               onPointerDown: (event) {
                 _mapPointerIds.add(event.pointer);
@@ -7131,53 +6991,12 @@ class _CockpitScreenState extends State<CockpitScreen> {
                   _manualMapGestureInProgress = false;
                 }
               },
-              child: GoogleMap(
-                initialCameraPosition: CameraPosition(
-                  target: _position == null
-                      ? _demoCenter
-                      : LatLng(_position!.latitude, _position!.longitude),
-                  zoom: _position == null ? 15.0 : 17.0,
-                  tilt: _is3d ? 55 : 0,
-                  bearing: _effectiveHeading ?? 0,
+              child: mb.MapWidget(
+                  styleUri: _activeMapStyleUri,
+                  onMapCreated: _onMapCreated,
+                  onStyleLoadedListener: _onMapStyleLoaded,
+                  onMapIdleListener: (_) => unawaited(_onMapCameraIdle()),
                 ),
-                onMapCreated: _onMapCreated,
-                onTap: _handleMapTap,
-                onLongPress: _handleMapLongPress,
-                mapType: _mapLayer == 'SATELLITE'
-                    ? MapType.satellite
-                    : _mapLayer == 'TERRAIN'
-                    ? MapType.terrain
-                    : _mapLayer == 'HYBRID'
-                    ? MapType.hybrid
-                    : MapType.normal,
-                style:
-                    (_mapStyleMode == 'NIGHT' ||
-                        (_mapStyleMode == 'AUTO' && _isNightTime))
-                    ? _googleMapNavigationStyle
-                    : null,
-                buildingsEnabled: true,
-                compassEnabled: false,
-                // Use the filtered in-app marker rather than Google's raw
-                // native blue dot, which can wander while the phone is still.
-                myLocationEnabled: false,
-                myLocationButtonEnabled: false,
-                mapToolbarEnabled: false,
-                zoomControlsEnabled: false,
-                trafficEnabled: _trafficEnabled,
-                rotateGesturesEnabled: true,
-                tiltGesturesEnabled: true,
-                zoomGesturesEnabled: true,
-                scrollGesturesEnabled: true,
-                gestureRecognizers: <Factory<OneSequenceGestureRecognizer>>{
-                  Factory<OneSequenceGestureRecognizer>(
-                    () => ScaleGestureRecognizer(),
-                  ),
-                },
-                onCameraMove: _onMapCameraMove,
-                onCameraIdle: _onMapCameraIdle,
-                markers: _navigationMarkers,
-                polylines: _mapPolylines,
-              ),
             )
           else
             const _DemoMap(),
@@ -7250,14 +7069,14 @@ class _CockpitScreenState extends State<CockpitScreen> {
               ],
             ),
           ),
-          if (_googleMapsAndroidKey.isEmpty)
+          if (_mapboxAccessToken.isEmpty)
             Positioned(
               left: 10,
               bottom: 42,
               child: _mapTag(
                 icon: Icons.layers_rounded,
                 title: 'MAP PREVIEW',
-                subtitle: 'ADD GOOGLE MAPS ANDROID KEY',
+                subtitle: 'ADD MAPBOX ACCESS TOKEN',
               ),
             ),
           if (!_navigating && !_routePreviewMode)
@@ -8156,7 +7975,7 @@ class _DemoMapPainter extends CustomPainter {
 
     final label = TextPainter(
       text: const TextSpan(
-        text: 'MAP PREVIEW  ·  ADD A GOOGLE MAPS KEY',
+        text: 'MAP PREVIEW  ·  ADD MAPBOX ACCESS TOKEN',
         style: TextStyle(
           color: Color(0xFFB5C6C1),
           fontSize: 10,

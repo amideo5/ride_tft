@@ -10,3 +10,4 @@ build/
 .env
 .env.*
 android/app/src/main/assets
+*.jks
