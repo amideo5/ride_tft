@@ -319,3 +319,30 @@ jobs:
             Ride-TFT-v${{ steps.version.outputs.version }}.apk
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+
+
+      # --------------------------------------------------
+      # TRIGGER WEBSITE RELEASE SYNC
+      # --------------------------------------------------
+      - name: Trigger website release update
+        shell: bash
+        env:
+          WEBSITE_REPOSITORY_DISPATCH_TOKEN: ${{ secrets.WEBSITE_REPOSITORY_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$WEBSITE_REPOSITORY_DISPATCH_TOKEN" ]; then
+            echo "WEBSITE_REPOSITORY_DISPATCH_TOKEN is required."
+            exit 1
+          fi
+
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --url https://api.github.com/repos/amideo5/amideo5.github.io/dispatches \
+            --header "Accept: application/vnd.github+json" \
+            --header "Authorization: Bearer $WEBSITE_REPOSITORY_DISPATCH_TOKEN" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --data '{"event_type":"ride-tft-release"}'
+
+          
