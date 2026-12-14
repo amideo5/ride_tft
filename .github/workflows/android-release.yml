@@ -54,16 +54,25 @@ jobs:
           channel: stable
           cache: true
 
-      
-      
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK components
+        shell: bash
         run: |
-          sdkmanager --install \
+          set -euo pipefail
+
+          SDKMANAGER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools" \
+            -type f -name sdkmanager | sort -V | tail -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" --install \
             "ndk;28.2.13676358" \
             "cmake;3.22.1"
+
 
 
       # --------------------------------------------------
