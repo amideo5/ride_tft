@@ -93,3 +93,7 @@ flutter run \
 - The map's 3D building coverage varies by location and zoom; a 3D camera angle does not guarantee every building is modelled.
 
 This is a development prototype, not a certified vehicle instrument cluster or safety-rated navigation system. Keep the phone securely mounted, do not interact with it while moving, obey road signs, and retain the bike's factory instrument cluster as authoritative.
+
+## Website app-store release updates
+
+When a GitHub Release is published, `.github/workflows/notify-website-store.yml` dispatches a `ride-tft-release` event to `amideo5/amideo5.github.io`. Configure the `WEBSITE_REPOSITORY_DISPATCH_TOKEN` Actions secret as a fine-grained personal access token restricted to that website repository with **Actions: write** permission. The website separately needs its `RIDE_TFT_RELEASE_TOKEN` secret, restricted to this repository with **Contents: read**, to fetch the latest private release and APK metadata.
